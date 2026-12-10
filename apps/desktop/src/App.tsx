@@ -1442,7 +1442,10 @@ export function App() {
                   fitPortrait(file, setPortrait);
                 }} />
               </div>
-              <input aria-label="Display name" placeholder="Display name" value={accountDraft.display} spellCheck={false} onChange={(event) => setAccountDraft((current) => ({ ...current, display: event.target.value }))} />
+              <label>
+                <span>Change Display Name</span>
+                <input aria-label="Display name" placeholder="Display name" value={accountDraft.display} spellCheck={false} onChange={(event) => setAccountDraft((current) => ({ ...current, display: event.target.value }))} />
+              </label>
               <label>
                 <span>Change Username</span>
                 <input aria-label="Username" value={accountDraft.username ? `@${accountDraft.username.replace(/^@/, "")}` : ""} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setAccountDraft((current) => ({ ...current, username: event.target.value.replace(/^@/, "") }))} />

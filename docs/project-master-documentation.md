@@ -1,418 +1,271 @@
-# MyCord / DCMAX Master Project Documentation
+# Yatai
 
-This is the single-source technical and operational document for the rebuilt MyCord project.
+This is the current description of the product, the running system, and how the pieces fit. Older pages in this folder that describe a public web app are historical. The app people open is the desktop build.
 
-## 1. Project Overview
+Yatai is a one-to-one desktop room. Two people who already know each other keep a voice call, a screen, and a chat in one Mac or Windows window. The address of that room is the other person, not a meeting link and not a server full of channels.
 
-MyCord is a web-first, real-time 1:1 collaboration app focused on:
+The product name on the window is Yatai. The bundle identifier is `com.mycord.shell`. The binary is `mycord-desktop`. The repository is still named dcmax.
 
-- Low-latency voice calling
-- Smooth screen sharing
-- Cross-device operation
-- Optional native sender experimentation for higher capture quality
+## 1. Who it is for
 
-Current launch direction is **public web-first** with native controls hidden behind a feature flag.
+The fit is two desks.
 
----
+A study pair, a long-distance friendship, a couple who both work from home, or a tutor and a student. One of them can be on a Mac and the other on Windows. They open the friend, talk, and look at a screen while they keep doing whatever they were doing. The thread is still there after the call ends.
 
-## 2. High-Level Architecture
+That is a different job from the products around it.
 
-### Components
+| Product | The job it already owns | What a pair gives up | What Yatai does instead |
+| --- | --- | --- | --- |
+| Discord | Drop-in voice for a group, and a DM call | A server to run. A free screen share is capped at 720p / 30 fps unless someone pays for Nitro | The pair is the whole product. No server roles |
+| WhatsApp | People already on a phone | The desktop app is a mirror of the phone | A desktop room, with the screen as a first-class path |
+| FaceTime | Apple households | Windows joins as a browser guest, and only if an Apple account starts the call | Mac and Windows are both the real app |
+| Zoom, Google Meet | A scheduled meeting | A link, a lobby, and on Zoom’s free plan a 40-minute cap for a group | No clock and no lobby. The friend is the address |
+| Slack huddle | A quick call inside company chat | The free plan is two people and 30 minutes, and the company is already in Slack | Useful only for a pair that does not live in Slack |
+| Tuple | Two engineers driving one machine | About $30 a person a month, and the other person can use your keyboard | Yatai shows a screen. It does not hand over the keyboard |
+| Pop, Hopp | The same pairing job, often cheaper | A guest can join from a link, and both people can control the screen | A friend list and a stored thread, without remote control |
 
-- `apps/web`: Next.js frontend (React + TypeScript + Tailwind + LiveKit client SDK)
-- `apps/api`: Node.js/Express backend (TypeScript + LiveKit server SDK)
-- `apps/native-sender`: Rust native capture/publisher service (Windows-first advanced path, macOS scaffold)
-- Live transport: LiveKit Cloud
-
-### Data and media responsibilities
-
-- Web app:
-  - UI state and user controls
-  - Local media capture in browser
-  - LiveKit room connect/publish/subscribe
-  - Optional native runtime control + telemetry display (when enabled)
-- API:
-  - Token issuance
-  - CORS and security boundaries
-  - Native runtime process management
-  - Native telemetry and publisher event ingestion
-  - LiveKit RTMP ingress provisioning for native publisher path
-- Native sender:
-  - Capture probing and backend selection
-  - FFmpeg encode/publish process orchestration
-  - Runtime status + heartbeat reporting to API
-
----
-
-## 3. End-to-End Flowcharts
-
-## 3.1 Public launch (web-first)
+Prices and caps were taken from those products’ own pages and help docs in December 2026. Discord’s cap is from its Go Live article (updated 19 June 2026). Slack’s free huddle limit is from Slack’s huddle FAQ. Tuple’s price is from its pricing page.
 
 ```mermaid
 flowchart LR
-  userA[Browser A] --> web[Vercel Web App]
-  userB[Browser B] --> web
-  web --> api[Render/Railway API]
-  web --> lk[LiveKit Cloud]
-  api --> lk
-  admin[Native Sender Internal Use] -. disabled for public UX .-> api
+  subgraph fit["Lead with this"]
+    desks["Two desks\nMac and Windows"]
+  end
+  subgraph later["A smaller fit"]
+    pair["Two people reviewing work\nscreen is for showing"]
+  end
+  subgraph leave["Leave these alone for now"]
+    company["A company replacing Zoom"]
+    phone["A family on phones"]
+    guild["A game server"]
+  end
+  desks --> pair
+  desks -.-> leave
 ```
 
-## 3.2 Web call join and media path
+Do not pitch Yatai as a company platform yet. There is no guest link, no group larger than two, no admin console, no phone app, and no recording. A company that already has Slack or Teams will not move for this. The first people to talk to are a campus pair, a long-distance pair, or a tutor, on a mix of Mac and Windows, who are tired of running a Discord server for a friendship of two.
+
+Do not claim it is more private than WhatsApp. Messages are stored for the account. Voice rides LiveKit. The direct picture stays between the two computers when that path opens, and otherwise rides the LiveKit screen-share track.
+
+## 2. What the app actually does
+
+### Account
+
+Email is only for sign-in. The username is the public name, two to 32 characters, letters, numbers, underscore, or hyphen. An optional display name, up to 32 characters, is what friends see above the username. An empty display name shows only `@username`. A photo is a JPEG data URL, resized in the app to 128 pixels, and stored on the account.
+
+The password is turned into a proof on the device: PBKDF2-HMAC-SHA256, 100,000 iterations, a 16-byte salt, a 32-byte hash. The account service compares the proof. It does not hash the password itself. That split exists because the earlier Cloudflare worker could not spend the CPU to hash, and the same request shape still runs on the VPS.
+
+A session is 32 random bytes. The database stores the SHA-256 of it. Sessions last 30 days. Sign-in with an unknown account is given a stable dummy salt so the timing does not reveal whether the email exists.
+
+### Friends
+
+Search matches username or display name, including a leading `@`. It returns any matching account, whether or not that person is in the app right now, up to eight people, with display name and photo. A request can be asked, accepted, rejected, or cancelled. Only friends whose request was accepted appear in Friends and in Direct Messages. Someone who merely joins a call is not inserted into the friend list.
+
+### Chat
+
+Messages are stored in MongoDB. Each one has an id, a pair, a sender, a recipient, text of 1 to 2,000 characters, and a time. The pair key is the two usernames, lowercased, sorted, and joined with `|`.
+
+The signed-in app also holds one WebSocket, in the Rust process, to `/live?session=…`. After a message is saved, the service pushes it to the other person’s socket. Typing is a small push on that same socket, sent when the composer goes from empty to text and refreshed while they keep typing. The desktop still polls `/chat` so a dropped socket catches up. A message that arrives both ways is kept once, by id.
+
+The typing bubble is CSS. It shows only for the person whose thread is open.
+
+### Call
+
+The phone beside a friend starts or joins the pair room. The room name is `yatai-` plus the two usernames, sorted and lowercased, cut to 64 characters. The sidebar Call button stays disabled.
+
+Voice is the LiveKit microphone. Screen audio is a separate screenshare-audio track. While a call is up, the app tells the account service it is live, about every four seconds, so the friend’s phone can turn green. Ending the call tombstones that record so a late heartbeat cannot recreate the ring. A non-friend is rejected.
+
+Escape during a call does not hang up. Closing the chat underneath a call does not leave the room.
+
+### Picture
+
+```mermaid
+flowchart TD
+  cap["Capture the chosen screen"] --> enc["Encode"]
+  enc --> hand{"Previous frame still encoding?"}
+  hand -->|yes| loss["Count a loss and ask for a keyframe"]
+  hand -->|no| send["Submit the frame"]
+  send --> path{"Direct QUIC path open?"}
+  path -->|yes| peer["Other Yatai window"]
+  path -->|no| lk["LiveKit screen-share track"]
+  lk --> peer
+  loss --> enc
+```
+
+The two apps exchange addresses on the LiveKit data channel and try to punch a direct QUIC connection. The video bytes do not go through the account service on that path. When the punch does not open, capture continues and the other app watches the LiveKit screen-share track instead.
+
+Repeated loss eases the bitrate. The floor is 800 kbps. Frame rate is not reduced to recover. A keyframe is requested when the handoff is busy.
+
+## 3. System
+
+```mermaid
+flowchart TB
+  subgraph desk["Each computer"]
+    ui["React window\napps/desktop"]
+    rust["Rust engine\napps/native-sender"]
+    ui -->|"Tauri commands"| rust
+  end
+
+  rust --> api["Node account service\nworkers/token/server.js"]
+  rust --> lk["LiveKit Cloud"]
+  api --> mongo["MongoDB database mycord"]
+  rust -. "direct picture" .-> rust
+```
+
+The React window cannot fetch the account service. Its content security policy is `default-src 'self'`, with inline styles and data-URL images allowed. Auth, people, friends, chat, call presence, and the live socket are Tauri commands. The socket library is `tokio-tungstenite` inside the desktop process. If the socket drops, it retries at 1, 2, 4, then at most 10 seconds. Sign-out bumps a generation counter so the old loop stops.
+
+### Repository
+
+| Path | What it is now |
+| --- | --- |
+| `apps/desktop` | The Yatai window. Tauri 2, React, the CSS |
+| `apps/native-sender` | The call engine: LiveKit, capture, the direct picture, account client |
+| `workers/token` | The account service. `src/index.js` is the route logic. `server.js` runs it under Node |
+| `apps/web`, `apps/api` | The earlier web client and its Express API. Not what Yatai opens |
+| `docs` | This document |
+
+`apps/native-sender/vendor/webrtc-sys` is LiveKit’s WebRTC glue. Treat it as a dependency, not as product code.
+
+### Account service routes
+
+All of these except `/health` and the socket are `POST`. `/health` is `GET` and returns `{"ok":true}`.
+
+| Route | Role |
+| --- | --- |
+| `/register` | Create an account from a password proof, username, email, and date of birth |
+| `/login` | `prepare: true` returns salt and iterations. The next call sends the proof |
+| `/session` | Check a stored session and return the public account |
+| `/logout` | End the session |
+| `/here` | Heartbeat. Updates `lastSeen` |
+| `/profile` | Change display name, username, password proof, or photo |
+| `/people` | Search accounts by username or display name |
+| `/circle` | List, ask, accept, reject, or cancel a friend request |
+| `/chat` | `send`, `sync`, or `type` |
+| `/call` | `live`, `end`, or `list` for the pair ring |
+| `/token` | Mint a LiveKit token. A valid session forces the LiveKit identity to the account username. With no session, the route still answers so older shells can join |
+| `/live` | WebSocket upgrade. The query carries the session |
 
 ```mermaid
 sequenceDiagram
-  participant U as User Browser
-  participant W as Web App
-  participant A as API
-  participant L as LiveKit Cloud
+  participant A as Yatai A
+  participant S as Account service
+  participant M as MongoDB
+  participant B as Yatai B
 
-  U->>W: Enter name + room, click Join
-  W->>A: POST /token
-  A-->>W: JWT token + LiveKit URL
-  W->>L: Connect to room
-  W->>L: Publish mic / optional screen
-  L-->>W: Subscribe remote tracks
+  A->>S: POST /chat send
+  S->>M: Save the message
+  S-->>A: The saved message
+  S--)B: Push on the open socket
+  B->>S: POST /chat sync
+  S-->>B: The same message, kept once by id
 ```
 
-## 3.3 Native runtime control and telemetry
-
-```mermaid
-sequenceDiagram
-  participant UI as Web UI (experimental)
-  participant API as API Server
-  participant NS as Native Sender
-  participant LK as LiveKit Cloud
-
-  UI->>API: POST /native/runtime/start
-  API->>LK: Ensure RTMP ingress
-  API->>NS: Spawn process with env + args
-  NS->>API: POST /native/publisher/events
-  NS->>API: POST /native/sessions (heartbeat telemetry)
-  NS->>LK: FFmpeg publish (RTMP primary, WHIP fallback)
-  UI->>API: Poll /native/runtime, /native/logs, /native/sessions
-  API-->>UI: Runtime + quality + logs
-```
-
----
-
-## 4. Monorepo Structure
-
-- `apps/web`: frontend app
-- `apps/api`: backend API
-- `apps/native-sender`: Rust native sender
-- `infra`: infra configs
-- `docs`: architecture, deployment, QA, roadmap docs
-
----
-
-## 5. Web App Technical Implementation (`apps/web`)
-
-### Core behavior
-
-- Uses LiveKit `Room` lifecycle for connection and state:
-  - connect/disconnect/reconnect handlers
-  - participant track subscribe handling
-  - connection quality display
-- Supports:
-  - Mic selection
-  - Mute/unmute
-  - Screen share toggle with quality profiles
-  - Copy invite link
-  - Fullscreen remote stream
-  - Keyboard shortcuts (`M`, `S`, `F`)
-
-### Quality and UX mechanics
-
-- `adaptiveStream` + `dynacast` enabled
-- Simulcast layers configured for better downstream adaptation
-- Quality profiles map resolution + frame rate + bitrate intent
-- Browser capability guards:
-  - secure-context checks for media APIs
-  - device enumeration fallbacks
-  - user-facing warnings for unsupported contexts
-
-### Native experimental integration
-
-- Feature flag:
-  - `NEXT_PUBLIC_ENABLE_NATIVE_EXPERIMENTAL`
-- If enabled:
-  - Polls native session telemetry
-  - Polls native publisher state
-  - Polls native runtime status + logs
-  - Allows start/stop runtime from UI
-  - Provides source preference toggle (native vs web participant)
-- If disabled:
-  - Native UI controls and logs hidden
-  - Public users remain in web-only path
-
-### UI evolution completed
-
-- Full dark-console redesign with:
-  - fixed sidebar
-  - high-contrast status pills
-  - mono/technical visual tone
-  - sharper corners and border hierarchy
-  - cleaner dashboard-like layout
-
----
-
-## 6. API Technical Implementation (`apps/api`)
-
-### Runtime and env model
-
-- Parses env via `zod`
-- Supports production constraints:
-  - requires `NATIVE_CONTROL_SECRET` in production
-  - requires explicit origin config in production
-- Security middleware:
-  - `cors` with allowlist
-  - `helmet`
-  - `express-rate-limit`
-
-### Core endpoints
-
-- Health:
-  - `GET /health`
-- Auth/token:
-  - `POST /token`
-  - supports `clientType`:
-    - `web`
-    - `native_sender`
-- Native telemetry:
-  - `POST /native/sessions`
-  - `GET /native/sessions/:roomName`
-  - `POST /native/publisher/events`
-  - `GET /native/publisher/:roomName`
-- Native runtime control:
-  - `POST /native/runtime/start`
-  - `POST /native/runtime/stop`
-  - `GET /native/runtime/:roomName`
-  - `GET /native/runtime/:roomName/logs`
-- Ingress provisioning:
-  - `POST /native/ingress/ensure`
-
-### Native runtime orchestration details
-
-- API spawns native sender process (`cargo run -- ...`) with room/capture/encoder args
-- Maintains in-memory maps for:
-  - runtime records
-  - process handles
-  - bounded runtime logs
-- Maps native publisher state into runtime status
-- Auto-ensures LiveKit RTMP ingress and injects `LIVEKIT_RTMP_URL` when launching runtime
-
----
-
-## 7. Native Sender Technical Implementation (`apps/native-sender`)
-
-### Native sender goals
-
-- Probe capture backend quality
-- Publish capture stream through FFmpeg to LiveKit ingest path
-- Report live telemetry and lifecycle events to API for observability
-
-### Runtime flow
-
-1. Load env/CLI config
-2. API health check
-3. Fetch `native_sender` token from API
-4. Publisher bootstrap:
-   - LiveKit TCP reachability check (hard requirement)
-   - WS signal probe (best effort warning path)
-5. Start FFmpeg publisher process (unless dry run)
-6. Capture pipeline bootstrap report
-7. Heartbeat loop:
-   - publish session metrics
-   - monitor publisher process health
-   - post error/stopped events on failure/shutdown
-
-### Capture/encoder modes
-
-- Capture modes:
-  - `auto`
-  - `scrap`
-  - `ffmpeg-ddagrab`
-- Encoder modes:
-  - `ffmpeg-h264-nvenc`
-  - `ffmpeg-libx264`
-  - `fast` placeholder path
-
-### FFmpeg publishing path
-
-- RTMP preferred when `LIVEKIT_RTMP_URL` exists
-- WHIP path retained as fallback path via URL resolution/env overrides
-- Realtime-friendly flags include:
-  - CFR timing controls
-  - short GOP / keyframe cadence
-  - no B-frames
-  - constrained bitrate/buffer
-- Stderr is piped, tailed, and surfaced for diagnostics without deadlocking
-
-### Native telemetry/event model
-
-- Session metric payload:
-  - achieved FPS
-  - produced/dropped frames
-  - ingest latency
-  - payload bytes
-- Publisher state events:
-  - `starting`
-  - `running`
-  - `stopped`
-  - `error`
-
----
-
-## 8. What Has Been Done (Chronological Outcome Summary)
-
-### Foundation and architecture
-
-- Rebuilt from earlier P2P/Electron concept into web-first stack with LiveKit SFU.
-- Established monorepo with web + API + native sender app.
-
-### Web reliability and usability fixes
-
-- Fixed browser media API availability issues in non-secure contexts.
-- Added capability messages for platform/browser audio-share limitations.
-- Hardened handling for ngrok HTML warning responses via content-type checks and headers.
-- Implemented robust room/join lifecycle UX, reconnection handling, and toasts.
-
-### Native observability and control
+Typing uses the socket first. The HTTP `type` action still writes a short-lived mark so a client whose socket is down can see the dots on the next sync. A typing mark is fresh for about 2.8 seconds. The collection expires documents after 30 seconds.
 
-- Added native telemetry endpoints and live polling in web UI.
-- Added runtime lifecycle control endpoints (start/stop/status/logs).
-- Added publisher lifecycle event reporting from native app to API.
-- Added in-memory runtime logs and status propagation to UI.
-
-### Native media ingest implementation
-
-- Added bootstrap connectivity checks and signaling probe logic.
-- Implemented FFmpeg launch path with capture/encoder mode controls.
-- Added RTMP ingress provisioning via LiveKit server SDK from API.
-- Added environment-driven ingest target resolution and fallback behavior.
+### Stored records
 
-### Quality/performance stabilization work
+Database name is the path of `MONGODB_URI`, or `mycord` when the URI has no database path.
 
-- Iterated FFmpeg flags for low-latency browser playback behavior.
-- Added encoder-specific presets/tunes and pixel format handling fixes.
-- Added keyframe/gop/b-frame/sc-threshold tuning.
-- Added backend fallback behaviors in Windows path.
+| Collection | What a document holds |
+| --- | --- |
+| `users` | Email, username, salt, proof, iteration count, optional display, optional photo, date of birth, `lastSeen` |
+| `sessions` | Hash of the session token, username, expiry |
+| `requests` | Friend request, from and to |
+| `friendships` | One row each direction after an accept |
+| `messages` | id, pair, from, to, text, time |
+| `reads` | How far a user has read a peer |
+| `typing` | pair, user, time |
+| `calls` | Pair room, members, last heartbeat. Ended calls are tombstoned, not deleted |
 
-### UI/UX redesign
+Username uniqueness is case-insensitive. Email is stored lowercased.
 
-- Reworked UI into a minimal dark dashboard style.
-- Added status chips for connection/native state, logs panel, and control surfaces.
-- Improved contrast, typography, and visual consistency.
+### Desktop commands
 
-### Deployment readiness hardening
+The window invokes `account`, `people`, `circle`, `chat`, `line`, `live`, `live_type`, and `live_note`, plus the call controls `join`, `leave`, `share`, `stop_share`, `tune`, mute, devices, and noise. `live` opens or closes the chat socket. `live_type` and `live_note` write a frame onto it after the account service has accepted the matching HTTP call, so a push still happens if the service’s own push is dropped.
 
-- Added production checks for secret/origin envs in API startup.
-- Added security middleware and rate limiting.
-- Added provider manifests (`render.yaml`, `railway.toml`).
-- Added deployment and QA runbooks:
-  - `docs/public-launch-runbook.md`
-  - `docs/production-e2e-qa.md`
-  - `docs/native-private-beta-milestone.md`
+Local keys: `mycord.session`, `mycord.user`, `mycord.display`. A session value of `"1"` is logged out. Photos are not written into the desk snapshot in local storage.
 
----
+## 4. Production
 
-## 9. Environment Variables (Operational Reference)
+The public host is `https://yatai-api.avyuktsoni.com`.
 
-## 9.1 API (`apps/api`)
+Nginx on the Vultr machine already serves another site. Yatai is an extra site file, `sites-available/yatai-api`, proxied to `127.0.0.1:8787`, with the upgrade headers a WebSocket needs and a one-hour read timeout so the socket can stay up. Caddy is not used, because ports 80 and 443 belong to nginx. Certbot issued the certificate for that hostname. The DNS A record is DNS-only at Cloudflare, so Let’s Encrypt can see the machine.
 
-- `NODE_ENV`
-- `PORT`
-- `WEB_ORIGINS` (or `WEB_ORIGIN`)
-- `LIVEKIT_URL`
-- `LIVEKIT_API_KEY`
-- `LIVEKIT_API_SECRET`
-- `NATIVE_CONTROL_SECRET`
-- `NATIVE_SENDER_BIN` (default `cargo`)
-- `NATIVE_SENDER_WORKDIR` (optional)
+The process is `systemd` unit `yatai`. It runs `node server.js` in `/opt/yatai` with `EnvironmentFile=/etc/yatai.env`. That file holds `MONGODB_URI`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, and `PORT=8787`. It is mode `600` and is not in git.
 
-## 9.2 Web (`apps/web`)
+`server.js` loads the same route module as the Cloudflare worker. On Node, the live socket is an in-memory map of username to sockets inside that one process. A second process would not see those sockets. One instance is the design.
 
-- `NEXT_PUBLIC_API_BASE_URL`
-- `NEXT_PUBLIC_ENABLE_NATIVE_EXPERIMENTAL`
-- `NEXT_PUBLIC_NATIVE_CONTROL_SECRET` (keep empty/unset in public mode)
+MongoDB Atlas must allow the VPS address. The desktop apps call `https://yatai-api.avyuktsoni.com`. `API_BASE_URL` overrides that for a local service.
 
-## 9.3 Native sender (`apps/native-sender`)
+The Cloudflare worker `dcmax-token` can still be deployed, but the current desktop builds do not call it. The worker’s free plan allows 10 ms of CPU per request. Account routes that open MongoDB cross that line and come back as an HTML error, which the app shows as “The account service did not accept that.” The VPS exists so those requests are ordinary Node work.
 
-- Consumes API/LiveKit vars injected by API runtime launch
-- Optional ingest overrides:
-  - `LIVEKIT_RTMP_URL`
-  - `LIVEKIT_WHIP_URL`
-  - `LIVEKIT_WHIP_BEARER_TOKEN`
+### Copy a service change onto the VPS
 
----
-
-## 10. Deployment Model (Recommended)
-
-## 10.1 Public production
-
-- Web on Vercel
-- API on Render (or Railway)
-- LiveKit Cloud as media backbone
-- Native experimental disabled for public users
-
-## 10.2 Deployment order
-
-1. Deploy API and verify `/health`
-2. Set Vercel web env to point to API domain
-3. Deploy web
-4. Update API CORS origins to exact Vercel domain(s)
-5. Run two-device production QA + LiveKit console verification
-
----
-
-## 11. Known Constraints and Tradeoffs
-
-- Browser-based system audio share has platform/browser limitations.
-- Current native publish path uses ingest bridge approach (RTMP/WHIP), not direct native WebRTC publish.
-- Runtime state is in-memory in API (sufficient for current scope, not HA persistence).
-- Public launch intentionally prioritizes stable web path over exposing experimental native controls.
-
----
-
-## 12. Next Milestone (Native Private Beta)
-
-Planned direction:
-
-- Implement direct native WebRTC publish path to LiveKit SFU
-- Add identity allowlist for private beta runtime controls
-- Expand telemetry with reconnect/fatal diagnostics
-- Re-enable native UI only behind private beta flags
-- Validate long-session stability and degraded-network behavior
-
-See `docs/native-private-beta-milestone.md`.
-
----
-
-## 13. Quick Commands
-
-From repo root:
+From the Mac, after editing `workers/token`:
 
 ```bash
+rsync -a --exclude node_modules --exclude .dev.vars --exclude .wrangler \
+  workers/token/ root@VPS:/opt/yatai/
+```
+
+On the VPS:
+
+```bash
+cd /opt/yatai && npm install
+systemctl restart yatai
+curl -sS http://127.0.0.1:8787/health
+curl -sS https://yatai-api.avyuktsoni.com/health
+```
+
+Both curls should print `{"ok":true}`.
+
+## 5. Build Yatai
+
+### macOS
+
+```bash
+cd apps/desktop
 npm install
-npm run dev:api
-npm run dev:web
+CARGO_TARGET_DIR="$PWD/../native-sender/target" npm run tauri build
 ```
 
-Production checks:
+Install the bundle without touching the older app:
 
 ```bash
-npm run build --workspace api
-npm run build --workspace web
+pkill -x mycord-desktop || true
+rm -rf "$HOME/Desktop/Yatai.app"
+ditto "apps/native-sender/target/release/bundle/macos/Yatai.app" "$HOME/Desktop/Yatai.app"
+codesign --force --sign - "$HOME/Desktop/Yatai.app"
+open "$HOME/Desktop/Yatai.app"
 ```
 
----
+The first launch asks for the microphone. The first share asks for screen recording. Those prompts belong to this bundle id.
 
-## 14. Reference Docs in Repository
+### Windows
 
-- `README.md`
-- `docs/native-capture-blueprint.md`
-- `docs/public-launch-runbook.md`
-- `docs/production-e2e-qa.md`
-- `docs/native-private-beta-milestone.md`
+Build on the Windows machine. The script the desktop uses sets `CARGO_TARGET_DIR=C:\t`, `RUSTFLAGS=-C target-feature=+crt-static`, runs `npm run tauri build -- --no-bundle`, and copies `C:\t\release\mycord-desktop.exe` to the Desktop as `Yatai.exe`. `--no-bundle` avoids an installer. The exe is unsigned.
 
+## 6. Limits, on purpose
+
+- Two people. Not a server, not a stage, not a meeting of ten.
+- Desktop only. No iPhone or Android client.
+- The other person cannot drive your mouse or keyboard.
+- A new friend has to install Yatai and be accepted. There is no guest link yet.
+- The account service is one Node process. Restarting it drops live sockets. Clients reconnect, and stored messages remain.
+- Search returns at most eight accounts.
+- Chat text is at most 2,000 characters. History kept in the window is the latest 200 notes in a thread.
+- The direct picture depends on the network between the two computers. The LiveKit track is the path when the punch does not open.
+- Voice quality and the room are LiveKit’s. Changing bitrate in the app is about the screen, not a reason to turn the microphone up.
+
+## 7. What to build next, if the pitch is the goal
+
+In the order a new pair actually feels them:
+
+1. A link the other person can open once, before both of them are friends inside the app. Pop and Tuple already win the first minute this way.
+2. A phone that can talk and read the thread. Screen share can stay on the desktop. Without a pocket client, the “we hang out while we live” story ends when someone stands up.
+3. Stay at two people until that is solid. A room of four is a later product. A server with channels is a different one.
+4. Remote control only if the buyer is a programming pair. That is Tuple’s market, and it is a different promise from showing a screen to a friend.
+
+## 8. Historical web app
+
+`apps/web` and `apps/api` are the earlier browser client: a Next.js page, an Express token server, and a local LiveKit compose file. They are not the Yatai window and they are not the production account service. The pages `test-matrix.md`, `public-launch-runbook.md`, `production-e2e-qa.md`, `native-private-beta-milestone.md`, and `native-capture-blueprint.md` describe that era. Use this document instead.

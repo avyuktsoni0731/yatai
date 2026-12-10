@@ -1,75 +1,33 @@
-# Native Sender (Windows + macOS Scaffold)
+# Native engine
 
-This app is the native capture publisher companion for MyCord.
+This crate is the call engine inside Yatai. The desktop shell links it. The older egui binary in this crate is a separate app and is not the one installed as Yatai.
 
-Current phase:
+Voice and the room use LiveKit. The screen tries a direct QUIC path between the two computers. Addresses are exchanged on the LiveKit data channel. When that path does not open, the same capture is published as the LiveKit screen-share track, and the other side watches that track. Desktop audio is the screen-share audio track, separate from the microphone.
 
-- Shared token bootstrap flow (`clientType: native_sender`)
-- Platform module abstraction for Windows/macOS
-- Dry-run startup path for both platforms
+The account service default is `https://yatai-api.avyuktsoni.com`. `API_BASE_URL` overrides it for a local process.
 
-Planned next:
+## Picture
 
-- Windows: DXGI Desktop Duplication + WASAPI loopback capture
-- macOS: ScreenCaptureKit + CoreAudio loopback capture
-- Hardware encoding path and LiveKit publishing integration
-
-## Setup
-
-1. Install Rust toolchain:
-
-```bash
-rustup --version
+```mermaid
+flowchart TD
+  capture["Screen capture"] --> encode["Encode"]
+  encode --> punch{"Direct QUIC path open?"}
+  punch -->|yes| peer["Other Yatai app"]
+  punch -->|no| room["LiveKit screen-share track"]
+  room --> peer
 ```
 
-2. Copy env file:
+The desktop shell always asks for the direct picture. A busy encode does not drop the aim of the capture. Repeated loss eases the bitrate. The floor is 800 kbps. Frame rate is not lowered to recover.
 
-```bash
-cp .env.example .env
-```
+## Layout
 
-3. Run:
+| Module | Role |
+| --- | --- |
+| `api.rs` | Account, friends, chat, call presence, LiveKit token |
+| `direct.rs` | Address exchange and the direct picture stream |
+| `publish.rs` | What gets sent into the room |
+| `watch.rs` | The incoming picture, direct or room |
+| `audio.rs` | Microphone and screen audio |
+| `app.rs` | The older egui shell |
 
-```bash
-cargo run -- --dry-run
-```
-
-## CLI
-
-- `--room <name>` override room
-- `--identity <id>` override sender identity
-- `--platform windows|macos|auto` choose platform backend
-- `--dry-run` skip media pipeline boot
-- `--target-fps <fps>` probe/pipeline target fps (default `60`)
-- `--probe-seconds <sec>` pacing probe duration when not dry-run (default `5`)
-- `--heartbeat-seconds <sec>` API report heartbeat interval after probe (default `3`)
-- `--encoder fast|ffmpeg-libx264|ffmpeg-h264-nvenc` choose encoder stage backend
-- `--capture auto|scrap|ffmpeg-ddagrab` choose capture backend (default `scrap`)
-
-## Current status (M1)
-
-- API health check (`GET /health`)
-- Token fetch (`POST /token` with `clientType: native_sender`)
-- Platform backend selection (windows/macos)
-- Backend diagnostics hints and bootstrap placeholders
-- Windows desktop frame capture probe via `scrap` with measured achieved FPS/resolution
-- Windows DXGI adapter probe (primary GPU introspection) to prepare migration to Desktop Duplication
-- Cross-platform pacing probe scaffolding remains for future macOS ScreenCaptureKit integration
-- Encoder-ready frame contract (`CapturedFrame`) with capture timestamp and ingest-latency metrics
-- Encoder-input adapter stage (`EncoderInputFrame`) with conversion metrics and end-to-end ingest timing
-- Windows capture now attempts `ffmpeg` DXGI source (`ddagrab`) first, then falls back to `scrap`
-  - For machines where ffmpeg capture is unreliable, use `--capture scrap` (now default).
-- Native sender now posts session quality reports to API (`POST /native/sessions`)
-- Native sender keeps posting heartbeat reports until stopped (`Ctrl+C`)
-- Windows encoder stage can now run FFmpeg H.264 encoding (NVENC/libx264) for real encode telemetry
-
-## FFmpeg Requirement (Windows Real Capture Path)
-
-For the new `ffmpeg-ddagrab` backend, install FFmpeg and make sure `ffmpeg` is in `PATH`.
-
-Example (winget):
-
-```bash
-winget install Gyan.FFmpeg
-```
-
+Vendor WebRTC code under `vendor/webrtc-sys` is upstream LiveKit glue. Its own README stays with that tree.
