@@ -377,10 +377,129 @@ struct OutputQueue {
 /// Plays 48 kHz stereo packets on the default output. `mute` replaces the
 /// sound with silence and drops anything already queued. `gain` is a percent
 /// from 0 to 200, applied as the samples leave for the speakers.
+///
+/// A synced player is the direct-path desktop audio. While WebRTC is playing
+/// the call, that sound is mixed into WebRTC's own output instead (see
+/// `mix_render`), so the echo canceller knows it and does not send it back
+/// through the microphone. The player's own stream takes over whenever WebRTC
+/// is not playing.
 pub struct AudioPlayer {
     queue: Arc<Mutex<OutputQueue>>,
     mute: Arc<AtomicBool>,
     _stream: Stream,
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        if let Ok(mut lane) = RENDER_LANE.lock() {
+            if lane.as_ref().is_some_and(|lane| Arc::ptr_eq(&lane.queue, &self.queue)) {
+                *lane = None;
+            }
+        }
+    }
+}
+
+/// The player whose sound goes into WebRTC's output.
+struct RenderLane {
+    queue: Arc<Mutex<OutputQueue>>,
+    mute: Arc<AtomicBool>,
+    gain: Arc<AtomicU32>,
+    clock: Option<Arc<PlayClock>>,
+}
+
+static RENDER_LANE: Mutex<Option<RenderLane>> = Mutex::new(None);
+/// Microseconds since `render_epoch` when WebRTC last asked for 10 ms of
+/// 48 kHz output. Zero means never.
+static RENDER_SEEN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// WebRTC stops calling when nothing is playing. Past this the player's own
+/// stream plays the desktop audio again.
+const RENDER_STALE_US: u64 = 60_000;
+
+fn render_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn render_alive() -> bool {
+    let seen = RENDER_SEEN_US.load(Ordering::Acquire);
+    seen != 0 && (render_epoch().elapsed().as_micros() as u64).saturating_sub(seen) < RENDER_STALE_US
+}
+
+fn owns_render(queue: &Arc<Mutex<OutputQueue>>) -> bool {
+    RENDER_LANE
+        .lock()
+        .ok()
+        .is_some_and(|lane| lane.as_ref().is_some_and(|lane| Arc::ptr_eq(&lane.queue, queue)))
+}
+
+/// Hands WebRTC's render hook to `mix_render`. Set `YATAI_SCREEN_AUDIO=cpal`
+/// to keep the desktop audio on its own output stream, as before.
+pub fn install_render_mix() {
+    if std::env::var("YATAI_SCREEN_AUDIO").as_deref() == Ok("cpal") {
+        session_log("screen audio: own output stream (YATAI_SCREEN_AUDIO=cpal)");
+        return;
+    }
+    render_epoch();
+    unsafe { dcmax_set_render_processor(Some(mix_render)) }
+}
+
+extern "C" {
+    fn dcmax_set_render_processor(
+        processor: Option<unsafe extern "C" fn(*const *mut f32, i32, i32, i32)>,
+    );
+}
+
+/// WebRTC is about to play these 10 ms. Add the desktop audio that is due.
+/// Samples are in the 16-bit range. Only 48 kHz is mixed: the queue is
+/// 48 kHz, and at any other rate the player's own stream keeps playing it.
+unsafe extern "C" fn mix_render(channels: *const *mut f32, rate: i32, num_channels: i32, num_frames: i32) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::AcqRel) {
+        session_log(&format!("screen audio: call output runs at {rate} Hz, {num_channels} ch"));
+    }
+    if rate != RATE as i32 || channels.is_null() || num_channels <= 0 || num_frames <= 0 || num_frames > 4096 {
+        return;
+    }
+    RENDER_SEEN_US.store((render_epoch().elapsed().as_micros() as u64).max(1), Ordering::Release);
+    let frames = num_frames as usize;
+    let mut planes: Vec<&mut [f32]> = Vec::with_capacity(num_channels as usize);
+    for index in 0..num_channels as usize {
+        let plane = unsafe { *channels.add(index) };
+        if plane.is_null() {
+            return;
+        }
+        planes.push(unsafe { std::slice::from_raw_parts_mut(plane, frames) });
+    }
+    let Ok(lane) = RENDER_LANE.lock() else { return };
+    let Some(lane) = lane.as_ref() else { return };
+    mix_into(lane, &mut planes);
+}
+
+fn mix_into(lane: &RenderLane, planes: &mut [&mut [f32]]) {
+    let Ok(mut queue) = lane.queue.lock() else { return };
+    if lane.mute.load(Ordering::Relaxed) {
+        queue.chunks.clear();
+        return;
+    }
+    let playout = if queue.timed {
+        lane.clock.as_ref().and_then(|clock| clock.now_us())
+    } else {
+        Some(i64::MAX)
+    };
+    let Some(playout) = playout else { return };
+    let percent = lane.gain.load(Ordering::Relaxed);
+    let frames = planes.first().map_or(0, |plane| plane.len());
+    for frame in 0..frames {
+        let (left, right) = take_sample(&mut queue, playout);
+        let (left, right) = (heard(left, percent) * 32767.0, heard(right, percent) * 32767.0);
+        match planes.len() {
+            1 => planes[0][frame] = (planes[0][frame] + (left + right) / 2.0).clamp(-32768.0, 32767.0),
+            _ => {
+                planes[0][frame] = (planes[0][frame] + left).clamp(-32768.0, 32767.0);
+                planes[1][frame] = (planes[1][frame] + right).clamp(-32768.0, 32767.0);
+            }
+        }
+    }
 }
 
 /// Scales one voice track. 100 is unchanged and 200 is twice as loud. WebRTC
@@ -475,6 +594,16 @@ impl AudioPlayer {
         };
         stream.play().context("failed to start audio playback")?;
         println!("watch audio: opus 48 kHz");
+        if let Some(clock) = clock {
+            if let Ok(mut lane) = RENDER_LANE.lock() {
+                *lane = Some(RenderLane {
+                    queue: Arc::clone(&queue),
+                    mute: Arc::clone(&mute),
+                    gain,
+                    clock: Some(clock),
+                });
+            }
+        }
         Ok(Self {
             queue,
             mute,
@@ -544,6 +673,11 @@ fn build_f32(
         .build_output_stream(
             config,
             move |output: &mut [f32], _| {
+                // WebRTC's output is carrying this sound. Leave the queue to it.
+                if render_alive() && owns_render(&queue) {
+                    output.fill(0.0);
+                    return;
+                }
                 let percent = gain.load(Ordering::Relaxed);
                 if mute.load(Ordering::Relaxed) {
                     output.fill(0.0);
@@ -1051,6 +1185,51 @@ mod tests {
         assert!((heard(0.25, 200) - 0.5).abs() < 0.0001);
         assert_eq!(heard(0.8, 200), 1.0);
         assert_eq!(heard(0.8, 0), 0.0);
+    }
+
+    #[test]
+    fn desktop_audio_is_added_to_what_the_call_plays() {
+        let queue = Arc::new(Mutex::new(OutputQueue { chunks: VecDeque::new(), timed: false }));
+        let mute = Arc::new(AtomicBool::new(false));
+        let lane = RenderLane {
+            queue: Arc::clone(&queue),
+            mute: Arc::clone(&mute),
+            gain: Arc::new(AtomicU32::new(100)),
+            clock: None,
+        };
+        // Two stereo frames: (0.5, -0.5) and (0.25, 0.25).
+        queue.lock().unwrap().chunks.push_back(AudioChunk {
+            timestamp_us: 0,
+            samples: vec![0.5, -0.5, 0.25, 0.25],
+            cursor: 0,
+        });
+        let mut left = [1000.0f32, 1000.0, 1000.0];
+        let mut right = [0.0f32; 3];
+        mix_into(&lane, &mut [&mut left[..], &mut right[..]]);
+        assert!((left[0] - (1000.0 + 16383.5)).abs() < 1.0, "{left:?}");
+        assert!((right[0] + 16383.5).abs() < 1.0, "{right:?}");
+        assert!((left[1] - (1000.0 + 8191.75)).abs() < 1.0, "{left:?}");
+        assert_eq!(left[2], 1000.0, "nothing queued adds nothing");
+
+        queue.lock().unwrap().chunks.push_back(AudioChunk {
+            timestamp_us: 0,
+            samples: vec![0.5, 0.0],
+            cursor: 0,
+        });
+        let mut mono = [0.0f32; 1];
+        mix_into(&lane, &mut [&mut mono[..]]);
+        assert!((mono[0] - 8191.75).abs() < 1.0, "{mono:?}");
+
+        queue.lock().unwrap().chunks.push_back(AudioChunk {
+            timestamp_us: 0,
+            samples: vec![1.0, 1.0],
+            cursor: 0,
+        });
+        mute.store(true, Ordering::Relaxed);
+        let mut muted = [0.0f32; 1];
+        mix_into(&lane, &mut [&mut muted[..]]);
+        assert_eq!(muted[0], 0.0);
+        assert!(queue.lock().unwrap().chunks.is_empty(), "mute drops the queue");
     }
 
     #[test]

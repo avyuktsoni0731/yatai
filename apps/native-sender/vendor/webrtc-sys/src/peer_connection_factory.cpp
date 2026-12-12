@@ -200,8 +200,12 @@ PeerConnectionFactory::PeerConnectionFactory(
   webrtc::AudioProcessing::Config apm_config;
   apm_config.pipeline.maximum_internal_processing_rate = 48000;
   apm_config.noise_suppression.enabled = false;
+  // The render stream carries the direct-path desktop audio (see
+  // create_render_mix). Mono analysis would also make what is played mono.
+  apm_config.pipeline.multi_channel_render = true;
   auto audio_processing = std::make_unique<webrtc::BuiltinAudioProcessingBuilder>(apm_config);
   audio_processing->SetCapturePostProcessing(livekit_ffi::create_noise_suppression());
+  audio_processing->SetRenderPreProcessing(livekit_ffi::create_render_mix());
   dependencies.audio_processing_builder = std::move(audio_processing);
 
   webrtc::EnableMedia(dependencies);

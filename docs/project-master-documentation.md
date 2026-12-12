@@ -75,7 +75,7 @@ The typing bubble is CSS. It shows only for the person whose thread is open.
 
 The phone beside a friend starts or joins the pair room. The room name is `yatai-` plus the two usernames, sorted and lowercased, cut to 64 characters. The sidebar Call button stays disabled.
 
-Voice is the LiveKit microphone. Screen audio is a separate screenshare-audio track. While a call is up, the app tells the account service it is live, about every four seconds, so the friend’s phone can turn green. Ending the call tombstones that record so a late heartbeat cannot recreate the ring. A non-friend is rejected.
+Voice is the LiveKit microphone. Screen audio is a separate screenshare-audio track on the LiveKit path, and Opus packets beside the picture on the direct path. The watcher mixes the direct-path screen audio into WebRTC's own output through a render pre-processor in the patched `webrtc-sys` (`create_render_mix`), so the echo canceller hears it as far-end sound and keeps it out of the watcher's microphone. That only happens while WebRTC's output runs at 48 kHz. Otherwise, or with `YATAI_SCREEN_AUDIO=cpal`, the sound plays on its own output stream as before, outside the echo canceller. The log line `screen audio: call output runs at … Hz` shows which applies. While a call is up, the app tells the account service it is live, about every four seconds, so the friend’s phone can turn green. Ending the call tombstones that record so a late heartbeat cannot recreate the ring. A non-friend is rejected.
 
 Escape during a call does not hang up. Closing the chat underneath a call does not leave the room.
 
@@ -87,14 +87,14 @@ flowchart TD
   enc --> hand{"Previous frame still encoding?"}
   hand -->|yes| loss["Count a loss and ask for a keyframe"]
   hand -->|no| send["Submit the frame"]
-  send --> path{"Direct QUIC path open?"}
+  send --> path{"QUIC open, direct or through the relay?"}
   path -->|yes| peer["Other Yatai window"]
   path -->|no| lk["LiveKit screen-share track"]
   lk --> peer
   loss --> enc
 ```
 
-The two apps exchange addresses on the LiveKit data channel and try to punch a direct QUIC connection. The video bytes do not go through the account service on that path. When the punch does not open, capture continues and the other app watches the LiveKit screen-share track instead.
+The two apps exchange addresses on the LiveKit data channel and try to punch a direct QUIC connection. The video bytes do not go through the account service on that path. When the sharer's addresses do not answer, the watcher dials the picture relay, a small UDP forwarder in the account service (`workers/token/relay.js`). Both apps register with it from the socket their QUIC connection uses, with a ticket `/token` signed for that friend room. The watcher dials the direct addresses first and the relay 1.5 s later; the first connection the sharer opens the picture stream on wins. QUIC runs end to end through the relay, so the relay copies encrypted packets it cannot read, and the watcher still pins the sharer's certificate. Everything that keeps the direct picture live, including the link meter and BBR, works the same through it. When neither opens within 7 s (4 s with no relay), capture continues and the other app watches the LiveKit screen-share track instead.
 
 On the direct path, frames travel in order on one QUIC stream. A lost packet holds back the frames behind it until it is resent. Nothing is skipped, but on a weak link the picture can fall seconds behind. The direct socket asks the OS for a 4 MB receive buffer and a 1 MB send buffer, so a keyframe burst at high bitrate is not dropped by the OS before QUIC sees it.
 
@@ -128,7 +128,7 @@ The React window cannot fetch the account service. Its content security policy i
 
 | Path | What it is now |
 | --- | --- |
-| `apps/desktop` | The Yatai window. Tauri 2, React, the CSS |
+| `apps/desktop` | The Yatai window. Tauri 2, React, the CSS. `App.tsx` holds the state and effects. `CallView`, `HomeView`, `AuthScreen` and `SettingsModal` draw the screens, and `model.ts`, `format.ts` and `ui.tsx` hold shared types, helpers and small components. `?preview=login`, `call`, `typing` and the rest show each screen in a plain browser under `npm run dev` |
 | `apps/native-sender` | The call engine: LiveKit, capture, the direct picture, account client |
 | `workers/token` | The account service. `src/index.js` is the route logic. `server.js` runs it under Node |
 | `docs` | This document |
@@ -151,7 +151,7 @@ All of these except `/health` and the socket are `POST`. `/health` is `GET` and 
 | `/circle` | List, ask, accept, reject, or cancel a friend request |
 | `/chat` | `send`, `sync`, or `type` |
 | `/call` | `live`, `end`, or `list` for the pair ring |
-| `/token` | Mint a LiveKit token. Needs a session. The identity is the account username, and the room must be the pair room of that account and an accepted friend. The command-line tools and the older egui shell send no session, so they cannot join |
+| `/token` | Mint a LiveKit token. Needs a session. The identity is the account username, and the room must be the pair room of that account and an accepted friend. With the relay on, it also returns `udpRelay` (host:port) and `relayTicket`, valid for that room and username until the LiveKit token expires. The command-line tools and the older egui shell send no session, so they cannot join |
 | `/live` | WebSocket upgrade. The query carries the session |
 
 ```mermaid
@@ -202,6 +202,16 @@ Nginx on the Vultr machine already serves another site. Yatai is an extra site f
 
 The process is `systemd` unit `yatai`. It runs `node server.js` in `/opt/yatai` with `EnvironmentFile=/etc/yatai.env`. That file holds `MONGODB_URI`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, and `PORT=8787`. It is mode `600` and is not in git.
 
+The picture relay runs in the same process when the file also holds:
+
+```bash
+RELAY_PORT=3479
+RELAY_PUBLIC=139.84.169.253:3479
+RELAY_SECRET=<64 random hex characters: openssl rand -hex 32>
+```
+
+`RELAY_PUBLIC` is what the apps are told, so it is the machine's IP and not a hostname behind Cloudflare's proxy, which carries no UDP. UDP 3479 has to be open in `ufw` and in the Vultr firewall group if one is attached. Without `RELAY_SECRET` the process makes one at start, and a restart then invalidates the tickets of calls already running. Without `RELAY_PORT` or `RELAY_PUBLIC` the relay is off and `/token` gives no relay pass. The service log prints a line per minute with the megabytes relayed. A 20 Mbps share is about 9 GB an hour, which counts against the Vultr plan's transfer.
+
 `server.js` loads the same route module as the Cloudflare worker. On Node, the live socket is an in-memory map of username to sockets inside that one process. A second process would not see those sockets. One instance is the design.
 
 MongoDB Atlas must allow the VPS address. The desktop apps call `https://yatai-api.avyuktsoni.com`. `API_BASE_URL` overrides that for a local service.
@@ -226,7 +236,7 @@ curl -sS http://127.0.0.1:8787/health
 curl -sS https://yatai-api.avyuktsoni.com/health
 ```
 
-Both curls should print `{"ok":true}`.
+Both curls should print `{"ok":true}`. With the relay on, `journalctl -u yatai -n 20` shows `relay: listening on udp 3479`. `npm test` in `workers/token` runs the relay tests.
 
 ## 5. Build Yatai
 
@@ -264,7 +274,8 @@ Build on the Windows machine. The script the desktop uses sets `CARGO_TARGET_DIR
 - The live socket passes typing and messages only between friends, and a message only after it is saved. What it pushes is the stored copy.
 - Search returns at most eight accounts.
 - Chat text is at most 2,000 characters. History kept in the window is the latest 200 notes in a thread.
-- The direct picture depends on the network between the two computers. The LiveKit track is the path when the punch does not open.
+- The direct picture depends on the network between the two computers, or on the relay when they cannot reach each other. The relay is one machine in one region, so a pair far from it pays the extra distance. The LiveKit track is the path when neither opens.
+- `src/relay.rs` in the engine is the older TCP relay for the command-line tools. The desktop app does not use it.
 - Voice quality and the room are LiveKit’s. Changing bitrate in the app is about the screen, not a reason to turn the microphone up.
 
 ## 7. What to build next, if the pitch is the goal

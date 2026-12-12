@@ -190,6 +190,7 @@ impl Engine {
         });
         let stage_thread = Arc::clone(&stage);
         crate::noise::install();
+        crate::audio::install_render_mix();
         std::thread::Builder::new()
             .name("mycord".to_string())
             .spawn(move || {

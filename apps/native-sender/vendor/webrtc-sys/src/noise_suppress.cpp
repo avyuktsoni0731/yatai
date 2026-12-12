@@ -35,9 +35,40 @@ class NoiseSuppression final : public webrtc::CustomProcessing {
   int rate_ = 0;
 };
 
+std::atomic<DcmaxNoiseFn> g_render{nullptr};
+
+class RenderMix final : public webrtc::CustomProcessing {
+ public:
+  void Initialize(int sample_rate_hz, int /*num_channels*/) override { rate_ = sample_rate_hz; }
+
+  void Process(webrtc::AudioBuffer* audio) override {
+    DcmaxNoiseFn fn = g_render.load(std::memory_order_acquire);
+    if (fn == nullptr || audio == nullptr) {
+      return;
+    }
+    const int channels = static_cast<int>(audio->num_channels());
+    const int frames = static_cast<int>(audio->num_frames());
+    if (channels <= 0 || frames <= 0 || audio->channels() == nullptr) {
+      return;
+    }
+    const int rate = rate_ > 0 ? rate_ : frames * 100;
+    fn(audio->channels(), rate, channels, frames);
+  }
+
+  std::string ToString() const override { return "dcmax render mix"; }
+
+ private:
+  int rate_ = 0;
+};
+
 }  // namespace
 
 namespace livekit_ffi {
+
+std::unique_ptr<webrtc::CustomProcessing> create_render_mix() {
+  return std::make_unique<RenderMix>();
+}
+
 
 std::unique_ptr<webrtc::CustomProcessing> create_noise_suppression() {
   return std::make_unique<NoiseSuppression>();
@@ -47,4 +78,8 @@ std::unique_ptr<webrtc::CustomProcessing> create_noise_suppression() {
 
 extern "C" void dcmax_set_noise_processor(DcmaxNoiseFn fn) {
   g_noise.store(fn, std::memory_order_release);
+}
+
+extern "C" void dcmax_set_render_processor(DcmaxNoiseFn fn) {
+  g_render.store(fn, std::memory_order_release);
 }
