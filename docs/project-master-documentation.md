@@ -53,7 +53,9 @@ Do not claim it is more private than WhatsApp. Messages are stored for the accou
 
 Email is only for sign-in. The username is the public name, two to 32 characters, letters, numbers, underscore, or hyphen. An optional display name, up to 32 characters, is what friends see above the username. An empty display name shows only `@username`. A photo is a JPEG data URL, resized in the app to 128 pixels, and stored on the account.
 
-The password is turned into a proof on the device: PBKDF2-HMAC-SHA256, 100,000 iterations, a 16-byte salt, a 32-byte hash. The account service compares the proof. It does not hash the password itself. That split exists because the earlier Cloudflare worker could not spend the CPU to hash, and the same request shape still runs on the VPS.
+The password is turned into a proof on the device: PBKDF2-HMAC-SHA256, 100,000 iterations, a 16-byte salt, a 32-byte hash. The account service does not hash the password itself. That split exists because the earlier Cloudflare worker could not spend the CPU to hash, and the same request shape still runs on the VPS. The service stores only `proofCheck`, the SHA-256 of the proof, so a copy of the database cannot be used to sign in. Accounts saved with the raw proof in `passwordHash` are rewritten the first time the service starts, and on their next sign-in.
+
+Sign-in allows 20 requests per address every 10 minutes, register 10 an hour, and search 60 a minute. The address is the last entry nginx adds to `X-Forwarded-For`. Past the limit the service answers 429.
 
 A session is 32 random bytes. The database stores the SHA-256 of it. Sessions last 30 days. Sign-in with an unknown account is given a stable dummy salt so the timing does not reveal whether the email exists.
 
@@ -142,7 +144,7 @@ All of these except `/health` and the socket are `POST`. `/health` is `GET` and 
 | `/circle` | List, ask, accept, reject, or cancel a friend request |
 | `/chat` | `send`, `sync`, or `type` |
 | `/call` | `live`, `end`, or `list` for the pair ring |
-| `/token` | Mint a LiveKit token. A valid session forces the LiveKit identity to the account username. With no session, the route still answers so older shells can join |
+| `/token` | Mint a LiveKit token. Needs a session. The identity is the account username, and the room must be the pair room of that account and an accepted friend. The command-line tools and the older egui shell send no session, so they cannot join |
 | `/live` | WebSocket upgrade. The query carries the session |
 
 ```mermaid
@@ -251,7 +253,8 @@ Build on the Windows machine. The script the desktop uses sets `CARGO_TARGET_DIR
 - Desktop only. No iPhone or Android client.
 - The other person cannot drive your mouse or keyboard.
 - A new friend has to install Yatai and be accepted. There is no guest link yet.
-- The account service is one Node process. Restarting it drops live sockets. Clients reconnect, and stored messages remain.
+- The account service is one Node process with one shared MongoDB connection pool. Restarting it drops live sockets. Clients reconnect, and stored messages remain.
+- The live socket passes typing and messages only between friends, and a message only after it is saved. What it pushes is the stored copy.
 - Search returns at most eight accounts.
 - Chat text is at most 2,000 characters. History kept in the window is the latest 200 notes in a thread.
 - The direct picture depends on the network between the two computers. The LiveKit track is the path when the punch does not open.

@@ -66,9 +66,44 @@ const env = {
   LIVEKIT_API_KEY: process.env.LIVEKIT_API_KEY,
   LIVEKIT_API_SECRET: process.env.LIVEKIT_API_SECRET,
   LIVEKIT_URL: process.env.LIVEKIT_URL,
-  INVITE_REQUIRED: process.env.INVITE_REQUIRED,
-  INVITES: process.env.INVITES,
+  SHARED_DB: true,
 };
+
+// Per-address limits for the routes someone would hammer to guess passwords,
+// make accounts in bulk, or walk the user list. nginx appends the caller's
+// address last in X-Forwarded-For; the process itself only listens on loopback.
+const LIMITS = {
+  "/login": { max: 20, windowMs: 10 * 60_000 },
+  "/register": { max: 10, windowMs: 60 * 60_000 },
+  "/people": { max: 60, windowMs: 60_000 },
+};
+const hits = new Map();
+
+function callerOf(req) {
+  const forwarded = String(req.headers["x-forwarded-for"] || "").split(",").map((part) => part.trim()).filter(Boolean);
+  return forwarded[forwarded.length - 1] || req.socket.remoteAddress || "unknown";
+}
+
+function limited(req) {
+  const path = (req.url || "").split("?")[0];
+  const rule = req.method === "POST" ? LIMITS[path] : null;
+  if (!rule) return false;
+  const key = `${path} ${callerOf(req)}`;
+  const now = Date.now();
+  const recent = (hits.get(key) || []).filter((at) => now - at < rule.windowMs);
+  recent.push(now);
+  hits.set(key, recent);
+  return recent.length > rule.max;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, times] of hits) {
+    const path = key.split(" ")[0];
+    const windowMs = LIMITS[path]?.windowMs || 0;
+    if (!times.some((at) => now - at < windowMs)) hits.delete(key);
+  }
+}, 5 * 60_000).unref();
 env.CHAT = {
   idFromName(name) {
     return String(name).toLowerCase();
@@ -128,6 +163,11 @@ async function toRequest(req) {
 const sockets = new WebSocketServer({ noServer: true });
 const server = http.createServer(async (req, res) => {
   try {
+    if (limited(req)) {
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "60" });
+      res.end(JSON.stringify({ error: "Too many tries. Wait a minute and try again." }));
+      return;
+    }
     const request = await toRequest(req);
     const response = await worker.fetch(request, env, runtime);
     const headers = Object.fromEntries(response.headers);

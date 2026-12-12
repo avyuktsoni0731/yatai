@@ -77,7 +77,7 @@ async function register(request, env) {
       email: account.email,
       username: account.username,
       passwordSalt: account.passwordSalt,
-      passwordHash: account.passwordHash,
+      proofCheck: await proofCheckOf(account.passwordHash),
       passwordIterations: account.passwordIterations,
       dob: account.dob,
       createdAt: new Date(),
@@ -111,14 +111,14 @@ async function login(request, env) {
   try {
     const user = account.email
     ? await database.users.findOne({ email: account.login })
-    : await database.users.findOne({ username: account.login }, { collation: NAME, projection: { username: 1, email: 1, display: 1, photo: 1, passwordSalt: 1, passwordHash: 1, passwordIterations: 1 } });
+    : await database.users.findOne({ username: account.login }, { collation: NAME, projection: { username: 1, email: 1, display: 1, photo: 1, passwordSalt: 1, passwordHash: 1, proofCheck: 1, passwordIterations: 1 } });
   if (account.prepare) {
     const digest = await hashSecret(`yatai-login:${account.login}`);
     const salt = typeof user?.passwordSalt === "string" && /^[0-9a-f]{32}$/.test(user.passwordSalt) ? user.passwordSalt : digest.slice(0, 32);
     const iterations = Number(user?.passwordIterations) > 0 ? Number(user.passwordIterations) : 100000;
     return Response.json({ salt, iterations });
   }
-  if (!user || !sameSecret(account.proof, user.passwordHash || "")) {
+  if (!user || !(await proofMatches(database, user, account.proof))) {
     return Response.json({ error: "Email, username, or password is wrong." }, { status: 401 });
   }
   const opened = await openSession(database, user);
@@ -210,8 +210,9 @@ async function profile(request, env) {
     else unset.display = "";
     if (passwordHash) {
       set.passwordSalt = passwordSalt;
-      set.passwordHash = passwordHash;
+      set.proofCheck = await proofCheckOf(passwordHash);
       set.passwordIterations = passwordIterations;
+      unset.passwordHash = "";
     }
     if (photoIncluded && typeof photo === "string") {
       if (photo) set.photo = photo;
@@ -242,9 +243,9 @@ async function renameUser(database, from, to) {
   await database.friendships.updateMany({ user: from }, { $set: { user: to } }, exact);
   await database.friendships.updateMany({ friend: from }, { $set: { friend: to } }, exact);
   await database.requests.updateMany({ from }, { $set: { from: to } }, exact);
-  await database.requests.updateMany({ to }, { $set: { to: to } }, exact);
+  await database.requests.updateMany({ to: from }, { $set: { to } }, exact);
   await database.messages.updateMany({ from }, { $set: { from: to } }, exact);
-  await database.messages.updateMany({ to }, { $set: { to: to } }, exact);
+  await database.messages.updateMany({ to: from }, { $set: { to } }, exact);
   await database.reads.updateMany({ user: from }, { $set: { user: to } }, exact);
   await database.reads.updateMany({ peer: from }, { $set: { peer: to } }, exact);
   await database.typing.updateMany({ user: from }, { $set: { user: to } }, exact);
@@ -727,6 +728,37 @@ async function openSession(database, user) {
   return publicAccount(user, session);
 }
 
+// The app sends a PBKDF2 proof, not the password. Storing that proof as-is would
+// let anyone holding a copy of the database sign in with it, so only its SHA-256
+// is kept. The proof already costs 100,000 PBKDF2 rounds per guess.
+async function proofCheckOf(proof) {
+  return hashSecret(`yatai-proof:${String(proof)}`);
+}
+
+async function proofMatches(database, user, proof) {
+  if (typeof user.proofCheck === "string" && user.proofCheck) {
+    return sameSecret(await proofCheckOf(proof), user.proofCheck);
+  }
+  // An account saved before proofCheck existed. Compare once, then upgrade it.
+  if (typeof user.passwordHash !== "string" || !sameSecret(proof, user.passwordHash)) return false;
+  await database.users.updateOne(
+    { _id: user._id },
+    { $set: { proofCheck: await proofCheckOf(proof) }, $unset: { passwordHash: "" } },
+  );
+  return true;
+}
+
+// Rewrites every account that still holds a raw proof. Runs once per process.
+async function upgradeStoredProofs(users) {
+  const old = users.find({ passwordHash: { $type: "string" } }, { projection: { _id: 1, passwordHash: 1 } });
+  for await (const row of old) {
+    await users.updateOne(
+      { _id: row._id, passwordHash: row.passwordHash },
+      { $set: { proofCheck: await proofCheckOf(row.passwordHash) }, $unset: { passwordHash: "" } },
+    );
+  }
+}
+
 function publicAccount(user, session = "") {
   return {
     username: user?.username || "",
@@ -751,20 +783,50 @@ function bearer(request) {
   return header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
 }
 
+// On the VPS (env.SHARED_DB) one client and its pool live for the whole process,
+// so a request does not pay for a new TLS handshake to Atlas. A Cloudflare
+// worker cannot share I/O between requests, so it still connects per request.
+function sharedClient(env) {
+  if (!globalThis.__yataiClient) {
+    const client = new MongoClient(env.MONGODB_URI, {
+      serverSelectionTimeoutMS: 5000,
+      connectTimeoutMS: 5000,
+      socketTimeoutMS: 20000,
+      maxPoolSize: 20,
+      family: 4,
+    });
+    globalThis.__yataiClient = client.connect().catch((err) => {
+      globalThis.__yataiClient = null;
+      throw err;
+    });
+  }
+  return globalThis.__yataiClient;
+}
+
 async function accounts(env) {
   if (!env.MONGODB_URI) {
     return { error: Response.json({ error: "Accounts are not configured." }, { status: 500 }) };
   }
-  const client = new MongoClient(env.MONGODB_URI, {
-    serverSelectionTimeoutMS: 5000,
-    connectTimeoutMS: 5000,
-    socketTimeoutMS: 20000,
-    maxPoolSize: 1,
-    family: 4,
-  });
+  const shared = Boolean(env.SHARED_DB);
+  let client = null;
   try {
-    await client.connect();
+    if (shared) {
+      client = await sharedClient(env);
+    } else {
+      client = new MongoClient(env.MONGODB_URI, {
+        serverSelectionTimeoutMS: 5000,
+        connectTimeoutMS: 5000,
+        socketTimeoutMS: 20000,
+        maxPoolSize: 1,
+        family: 4,
+      });
+      await client.connect();
+    }
     const database = client.db(databaseName(env.MONGODB_URI));
+    if (!globalThis.__mycordProofs) {
+      await upgradeStoredProofs(database.collection("users"));
+      globalThis.__mycordProofs = true;
+    }
     if (!globalThis.__mycordReady) {
       await Promise.all([
         database.collection("users").createIndex({ email: 1 }, { unique: true }),
@@ -803,11 +865,13 @@ async function accounts(env) {
       reads: database.collection("reads"),
       calls: database.collection("calls"),
       typing: database.collection("typing"),
-      close: () => client.close(),
+      close: shared ? null : () => client.close(),
     };
   } catch {
     globalThis.__mycordReady = false;
-    try { await client.close(); } catch { /* already failed */ }
+    if (!shared && client) {
+      try { await client.close(); } catch { /* already failed */ }
+    }
     return { error: Response.json({ error: "The account service is unavailable." }, { status: 500 }) };
   }
 }
@@ -832,26 +896,29 @@ async function issueToken(request, env) {
     return Response.json({ error: "Invalid payload" }, { status: 400 });
   }
   const roomName = String(body.roomName ?? "");
-  let identity = String(body.identity ?? "");
-  const invite = body.invite ? String(body.invite) : "";
-  const presented = bearer(request);
-  let database;
-  if (presented) {
-    database = await accounts(env);
-    if (database.error) return database.error;
-    try {
-      const user = await userForRequest(request, database, { value: {} });
-      if (!user) return Response.json({ error: "Sign in again." }, { status: 401 });
-      identity = user.username;
-    } finally {
-      await release(database);
-    }
-  }
-  if (!/^[a-zA-Z0-9_-]{2,64}$/.test(roomName) || !/^[a-zA-Z0-9_-]{2,64}$/.test(identity)) {
+  if (!/^[a-zA-Z0-9_-]{2,64}$/.test(roomName)) {
     return Response.json({ error: "Invalid payload" }, { status: 400 });
   }
-  if (!inviteAllowed(env, invite, roomName)) {
-    return Response.json({ error: "Invite is not valid for this room" }, { status: 401 });
+  // A call room is only for the two friends it is named after. Without a
+  // session anyone could join any pair's room and hear and see the call.
+  if (!bearer(request)) return Response.json({ error: "Sign in again." }, { status: 401 });
+  const database = await accounts(env);
+  if (database.error) return database.error;
+  let identity = "";
+  try {
+    const user = await userForRequest(request, database, { value: {} });
+    if (!user) return Response.json({ error: "Sign in again." }, { status: 401 });
+    identity = user.username;
+    const friends = await database.friendships
+      .find({ user: identity }, { collation: NAME, projection: { friend: 1, _id: 0 } })
+      .toArray();
+    const allowed = friends.some((row) => row.friend && roomFor(identity, row.friend) === roomName);
+    if (!allowed) return Response.json({ error: "You can only join a call with a friend." }, { status: 403 });
+  } finally {
+    await release(database);
+  }
+  if (!/^[a-zA-Z0-9_-]{2,64}$/.test(identity)) {
+    return Response.json({ error: "Invalid payload" }, { status: 400 });
   }
   if (!env.LIVEKIT_API_KEY || !env.LIVEKIT_API_SECRET || !env.LIVEKIT_URL) {
     return Response.json({ error: "LiveKit is not configured" }, { status: 500 });
@@ -877,19 +944,6 @@ async function issueToken(request, env) {
     relay: null,
     roomName,
     identity,
-  });
-}
-
-function inviteAllowed(env, invite, roomName) {
-  const required = env.INVITE_REQUIRED === "true";
-  const rules = String(env.INVITES ?? "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  if (!invite) return !required;
-  return rules.some((rule) => {
-    const [code, room] = rule.split(":");
-    return code === invite && room === roomName;
   });
 }
 
@@ -1006,17 +1060,40 @@ export class ChatSocket {
     const me = ws.deserializeAttachment()?.username || "";
     const to = String(data?.to || "").trim();
     if (!me || !/^[A-Za-z0-9_-]{2,32}$/.test(to) || to.toLowerCase() === me.toLowerCase()) return;
+    if (data?.type !== "typing" && data?.type !== "message") return;
+    // A frame from the socket is only passed on to a friend. A message is only
+    // passed on once it is saved, and the saved copy is what gets pushed, so a
+    // socket cannot put words in someone's thread that the service never stored.
     let payload = null;
-    if (data?.type === "typing") {
+    const known = this.friendsSeen || (this.friendsSeen = new Map());
+    const key = `${me.toLowerCase()}>${to.toLowerCase()}`;
+    if (data.type === "typing" && (known.get(key) || 0) > Date.now()) {
       payload = { type: "typing", username: me, on: data.on === true };
-    } else if (data?.type === "message") {
-      const text = String(data.message?.text || "").trim();
-      const id = String(data.message?.id || "");
-      const at = Number(data.message?.at) || Date.now();
-      if (!text || text.length > 2000 || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) return;
-      payload = { type: "message", message: { id, author: me, to, text, at } };
     }
-    if (!payload) return;
+    const database = payload ? null : await accounts(this.env);
+    if (database?.error) return;
+    if (database) try {
+      const friend = await database.friendships.findOne(
+        { user: me, friend: to },
+        { collation: NAME, projection: { friend: 1, _id: 0 } },
+      );
+      if (!friend) {
+        known.delete(key);
+        return;
+      }
+      known.set(key, Date.now() + 60_000);
+      if (data.type === "typing") {
+        payload = { type: "typing", username: me, on: data.on === true };
+      } else {
+        const id = String(data.message?.id || "");
+        if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return;
+        const row = await database.messages.findOne({ id, pair: pairKey(me, friend.friend) });
+        if (!row || String(row.from).toLowerCase() !== me.toLowerCase()) return;
+        payload = { type: "message", message: noteOf(row) };
+      }
+    } finally {
+      await release(database);
+    }
     const id = this.env.CHAT.idFromName(to.toLowerCase());
     await this.env.CHAT.get(id).fetch("https://chat/push", {
       method: "POST",
