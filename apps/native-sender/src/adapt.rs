@@ -14,6 +14,9 @@ const FLOOR_BPS: u64 = 1_500_000;
 const WARMUP_SECONDS: u32 = 2;
 const CLEAR_BEFORE_CLIMB: u32 = 5;
 const MIN_FPS: u32 = 15;
+/// Share of the measured link the encoder aims at, leaving room to drain
+/// the queue that built up before the report.
+const FIT_SHARE_PERCENT: u64 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pace {
@@ -32,6 +35,8 @@ pub struct PictureAdapt {
     seen: u32,
     clear_seconds: u32,
     tight_seconds: u32,
+    /// Link reports below the floor since the last change.
+    below_floor: u32,
 }
 
 impl PictureAdapt {
@@ -49,6 +54,7 @@ impl PictureAdapt {
             seen: 0,
             clear_seconds: 0,
             tight_seconds: 0,
+            below_floor: 0,
         }
     }
 
@@ -80,6 +86,41 @@ impl PictureAdapt {
             changed: false,
             reason: "holding",
         }
+    }
+
+    /// The direct link carried `link_bps` while the sharer was waiting on
+    /// it. Aim under that number at once instead of easing a step a second:
+    /// every second spent above it adds that much delay to the picture.
+    /// Frame rate is kept. The usual climb tries higher again once the pipe
+    /// stays clear, and the next report brings the rate back if the link
+    /// still cannot carry it.
+    pub fn fit(&mut self, link_bps: u64) -> Pace {
+        let previous_bps = self.applied_bps;
+        let previous_fps = self.applied_fps;
+        // No warm-up here, unlike `observe`. A report needs half a second of
+        // backlog, which slow start on a fast link does not build, and every
+        // second spent waiting at a rate the link cannot carry is a second of
+        // delay the watcher has to sit through later.
+        let wanted = link_bps.saturating_mul(FIT_SHARE_PERCENT) / 100;
+        let aim = wanted.clamp(self.floor_bps, self.ceiling_bps);
+        if aim < self.applied_bps {
+            self.applied_bps = aim;
+            self.clear_seconds = 0;
+            self.below_floor = 0;
+            return self.finish(previous_bps, previous_fps, "fitting");
+        }
+        // Already at the floor and the link still carries less. Fewer frames
+        // is the only way left to stop the picture falling behind.
+        if wanted < self.floor_bps && self.applied_bps <= self.floor_bps {
+            self.clear_seconds = 0;
+            self.below_floor += 1;
+            if self.below_floor >= 2 && self.applied_fps > MIN_FPS {
+                self.below_floor = 0;
+                self.applied_fps = (self.applied_fps / 2).max(MIN_FPS);
+                return self.finish(previous_bps, previous_fps, "slowing");
+            }
+        }
+        self.finish(previous_bps, previous_fps, "holding")
     }
 
     /// One observation is about one second of the picture pipe.
@@ -461,6 +502,31 @@ mod tests {
         }
         assert!(climbed.bps > eased.bps, "{}", climbed.bps);
         assert!(climbed.bps < 20_000_000, "{}", climbed.bps);
+    }
+
+    #[test]
+    fn a_slow_link_is_fitted_in_one_step_and_keeps_the_frame_rate() {
+        let mut adapt = PictureAdapt::new(20_000, 60);
+        let fitted = adapt.fit(5_000_000);
+        assert_eq!(fitted.reason, "fitting");
+        assert_eq!(fitted.bps, 4_000_000);
+        assert_eq!(fitted.fps, 60);
+        assert!(!adapt.fit(6_000_000).changed, "a faster report does not raise the rate");
+        assert_eq!(adapt.fit(1_000_000).bps, 1_500_000, "the floor holds");
+        assert_eq!(adapt.pace().fps, 60);
+    }
+
+    #[test]
+    fn a_link_below_the_floor_halves_the_frame_rate() {
+        let mut adapt = PictureAdapt::new(4_000, 60);
+        adapt.observe(57, 57, 0);
+        adapt.observe(57, 57, 0);
+        assert_eq!(adapt.fit(1_000_000).bps, 1_500_000);
+        assert!(!adapt.fit(1_000_000).changed, "one report at the floor waits");
+        let slowed = adapt.fit(1_000_000);
+        assert_eq!(slowed.reason, "slowing");
+        assert_eq!(slowed.fps, 30);
+        assert_eq!(slowed.bps, 1_500_000);
     }
 
     #[test]

@@ -224,7 +224,7 @@ pub async fn follow(
         if per_frame {
             crate::frames::receive(local, frames_connection, send, recv).await;
         } else {
-            bridge(local, send, recv).await;
+            bridge(local, send, recv, None).await;
         }
     });
     loop {
@@ -474,8 +474,11 @@ async fn serve(
                     if per_frame {
                         crate::frames::send(tcp, prelude, connection, send, recv).await;
                     } else {
-                        let _connection = connection;
-                        bridge(tcp, send, recv).await;
+                        let sharing = Sharing {
+                            connection,
+                            meter: &crate::link::SHARE_LINK,
+                        };
+                        bridge(tcp, send, recv, Some(sharing)).await;
                     }
                     log_line("picture direct: picture stopped");
                 }
@@ -809,8 +812,36 @@ fn log_line(line: &str) {
     crate::audio::session_log(line);
 }
 
-async fn bridge(local: tokio::net::TcpStream, mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
+/// The sharer's side of the bridge watches the link it is filling.
+struct Sharing {
+    connection: quinn::Connection,
+    meter: &'static crate::link::LinkMeter,
+}
+
+impl Sharing {
+    fn wire(&self) -> crate::link::Wire {
+        let stats = self.connection.stats();
+        crate::link::Wire {
+            udp_bytes: stats.udp_tx.bytes,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+        }
+    }
+}
+
+async fn bridge(
+    local: tokio::net::TcpStream,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    sharing: Option<Sharing>,
+) {
     local.set_nodelay(true).ok();
+    if sharing.is_some() {
+        // The kernel grows a loopback buffer to megabytes when the reader
+        // falls behind, and every byte there is a picture the watcher sees
+        // late. The encoder's side of the pipe is capped the same way.
+        let _ = socket2::SockRef::from(&local).set_recv_buffer_size(256 * 1024);
+    }
     let (mut reader, mut writer) = local.into_split();
     // The two directions have to stay independent. The watcher often sends
     // nothing, and treating that quiet direction as a closed connection was
@@ -818,14 +849,34 @@ async fn bridge(local: tokio::net::TcpStream, mut send: quinn::SendStream, mut r
     let to_remote = async move {
         let mut buf = vec![0u8; 64 * 1024];
         let mut sent = 0u64;
+        let mut sampler = crate::link::Sampler::default();
+        let mut window = std::time::Instant::now();
+        if let Some(sharing) = &sharing {
+            sampler.close(Duration::ZERO, sharing.wire());
+        }
         loop {
             let size = match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(size) => size,
             };
+            let started = std::time::Instant::now();
             if send.write_all(&buf[..size]).await.is_err() {
                 eprintln!("picture direct: send stopped after {sent} bytes");
                 break;
+            }
+            if let Some(sharing) = &sharing {
+                sampler.waited(started.elapsed());
+                let elapsed = window.elapsed();
+                if elapsed >= crate::link::SAMPLE {
+                    window = std::time::Instant::now();
+                    let stats = sharing.connection.stats();
+                    sharing
+                        .connection
+                        .set_send_window(crate::link::send_window_for(stats.path.cwnd));
+                    if let Some(bps) = sampler.close(elapsed, sharing.wire()) {
+                        sharing.meter.report(bps);
+                    }
+                }
             }
             if sent == 0 {
                 println!("picture direct: sending picture bytes");
@@ -1128,6 +1179,14 @@ fn transport() -> Arc<quinn::TransportConfig> {
     // Streams of equal priority leave in the order they were written, so
     // frames are not interleaved and a healthy link delivers them in order.
     transport.send_fairness(false);
+    // BBR paces to the rate it measures and does not read a lost packet as
+    // a full link. Cubic halves on every loss, so a lossy hotspot carried a
+    // fraction of what it could and the picture fell seconds behind
+    // (`paced_survey`, 6 Mbps link, 1% loss: about 80 ms against 2.5 s).
+    // `YATAI_CC=cubic` brings the old controller back for a comparison.
+    if std::env::var("YATAI_CC").as_deref() != Ok("cubic") {
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     Arc::new(transport)
 }
 
@@ -1384,7 +1443,11 @@ mod tests {
     /// Forwards UDP between one client and `server`, with a fixed delay each
     /// way and bursty loss once the handshake is done. Packets leave one at a
     /// time from a queue, so the proxy itself never overflows a socket buffer.
-    async fn lossy_proxy(server: SocketAddr, delay: Duration, loss_permille: u64) -> SocketAddr {
+    ///
+    /// With `rate_bps` above zero, the direction toward the client is a
+    /// bottleneck of that rate with 100 ms of queue; a packet that would wait
+    /// longer is dropped, the way a router's full queue drops it.
+    async fn lossy_proxy(server: SocketAddr, delay: Duration, loss_permille: u64, rate_bps: u64) -> SocketAddr {
         let std_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         widen_buffers(&std_socket);
         std_socket.set_nonblocking(true).unwrap();
@@ -1411,6 +1474,7 @@ mod tests {
             let mut rng = 0x2545_F491_4F6C_DD1Du64;
             let mut burst = false;
             let mut buf = vec![0u8; 2048];
+            let mut free_at = tokio::time::Instant::now();
             loop {
                 let Ok((size, from)) = socket.recv_from(&mut buf).await else { return };
                 let to = if from == server {
@@ -1431,7 +1495,17 @@ mod tests {
                 if drop {
                     continue;
                 }
-                let _ = queue_tx.send((tokio::time::Instant::now() + delay, to, buf[..size].to_vec()));
+                let now = tokio::time::Instant::now();
+                let mut leaves = now;
+                if rate_bps > 0 && from == server {
+                    let start = free_at.max(now);
+                    if start.duration_since(now) > Duration::from_millis(100) {
+                        continue;
+                    }
+                    free_at = start + Duration::from_nanos(size as u64 * 8 * 1_000_000_000 / rate_bps);
+                    leaves = free_at;
+                }
+                let _ = queue_tx.send((leaves + delay, to, buf[..size].to_vec()));
             }
         });
         addr
@@ -1541,7 +1615,7 @@ mod tests {
         let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         widen_buffers(&server_socket);
         let server_addr = server_socket.local_addr().unwrap();
-        let proxy = lossy_proxy(server_addr, Duration::from_millis(20), link.loss_permille).await;
+        let proxy = lossy_proxy(server_addr, Duration::from_millis(20), link.loss_permille, 0).await;
         let (negotiated_tx, negotiated_rx) = tokio::sync::oneshot::channel();
         let host = tokio::spawn(async move {
             let provider = provider();
@@ -1581,7 +1655,7 @@ mod tests {
                 crate::frames::send(encoder_tcp, Vec::new(), connection, send, recv).await;
             } else {
                 let _keep = connection;
-                bridge(encoder_tcp, send, recv).await;
+                bridge(encoder_tcp, send, recv, None).await;
             }
             drop(endpoint);
         });
@@ -1597,7 +1671,7 @@ mod tests {
             if per_frame_client {
                 crate::frames::receive(local, connection, send, recv).await;
             } else {
-                bridge(local, send, recv).await;
+                bridge(local, send, recv, None).await;
             }
         });
 
@@ -1658,6 +1732,234 @@ mod tests {
         assert!(mixed.shown > 0, "{mixed:?}");
     }
 
+    // ---- The real picture sender and bitrate control on a lossy link ----
+
+    #[derive(Debug)]
+    struct PacedResult {
+        shown: usize,
+        gaps: usize,
+        longest_freeze_ms: u128,
+        p95_latency_ms: u128,
+        /// The last half of the run, after the bitrate has had time to settle.
+        settled_p95_ms: u128,
+        settled_shown: usize,
+        final_kbps: u64,
+    }
+
+    /// Shares for `seconds` at 60 fps through `PictureSender`, the sharing
+    /// bridge and QUIC, over a 40 ms link with bursty loss. With `adaptive`
+    /// the encoder follows `PictureAdapt` and the link meter the way the
+    /// share loop does; without it the bitrate stays at `cap_kbps`.
+    /// `link_kbps` is the bottleneck toward the watcher, zero for none.
+    async fn paced_run(loss_permille: u64, link_kbps: u64, cap_kbps: u32, adaptive: bool, seconds: u64) -> PacedResult {
+        use crate::adapt::PictureAdapt;
+        use crate::frames::{Kind, Splitter};
+        use crate::link::LinkMeter;
+        use crate::picture::PictureSender;
+        let start = std::time::Instant::now();
+        let now_us = move || start.elapsed().as_micros() as i64;
+        let meter: &'static LinkMeter = Box::leak(Box::new(LinkMeter::new()));
+        let run = Duration::from_secs(seconds);
+
+        let encoder_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let encoder_addr = encoder_listener.local_addr().unwrap();
+        let final_kbps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let final_out = Arc::clone(&final_kbps);
+        let encoder = std::thread::spawn(move || {
+            let picture = PictureSender::connect(encoder_addr).unwrap();
+            let mut adapt = PictureAdapt::new(cap_kbps, 60);
+            let mut bps = u64::from(cap_kbps) * 1000;
+            let mut fps = 60u64;
+            let mut encoded = 0u64;
+            let mut last_sent = 0u64;
+            let mut last_skipped = 0u64;
+            let mut second = std::time::Instant::now();
+            let mut next_key = true;
+            let began = std::time::Instant::now();
+            let mut frame = 0u64;
+            while began.elapsed() < run {
+                let due = began + Duration::from_micros(frame * 16_667);
+                if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                frame += 1;
+                if adaptive {
+                    if let Some(link) = meter.take() {
+                        let pace = adapt.fit(link);
+                        bps = pace.bps;
+                        fps = u64::from(pace.fps);
+                    }
+                }
+                // A lower frame rate is every second or fourth capture.
+                if frame % (60 / fps.max(1)).max(1) != 0 {
+                    continue;
+                }
+                let key = next_key || frame % 60 == 0 || picture.take_keyframe();
+                next_key = false;
+                let delta = (bps / 8 / fps) as usize;
+                let size = if key { delta * 5 } else { delta * 9 / 10 };
+                let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+                picture.offer(&payload, key, now_us(), None);
+                encoded += 1;
+                if second.elapsed() >= Duration::from_secs(1) {
+                    second = std::time::Instant::now();
+                    let sent = picture.sent() - last_sent;
+                    let skipped = picture.skipped() - last_skipped;
+                    last_sent = picture.sent();
+                    last_skipped = picture.skipped();
+                    let pace = adapt.observe(encoded, sent, skipped);
+                    encoded = 0;
+                    if adaptive {
+                        bps = pace.bps;
+                        fps = u64::from(pace.fps);
+                    }
+                }
+            }
+            final_out.store(bps / 1000, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1500));
+        });
+        let (encoder_tcp, _) = encoder_listener.accept().await.unwrap();
+
+        let player_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let player_addr = player_listener.local_addr().unwrap();
+        let player = tokio::spawn(async move {
+            let (stream, _) = player_listener.accept().await.unwrap();
+            let (mut input, mut ask) = stream.into_split();
+            let mut splitter = Splitter::default();
+            let mut next: Option<u32> = None;
+            let mut last_ask: Option<std::time::Instant> = None;
+            let mut shown: Vec<(std::time::Instant, u128)> = Vec::new();
+            let mut gaps = 0usize;
+            let mut buf = vec![0u8; 64 * 1024];
+            let deadline = tokio::time::Instant::now() + run + Duration::from_millis(2500);
+            loop {
+                let Ok(Ok(size)) = tokio::time::timeout_at(deadline, input.read(&mut buf)).await else { break };
+                if size == 0 { break; }
+                splitter.push(&buf[..size]);
+                while let Some(record) = splitter.next_record() {
+                    if record.kind == Kind::Audio { continue; }
+                    let key = record.kind == Kind::Key;
+                    let follows = match next { Some(expected) => record.frame_id == expected, None => key };
+                    if !key && !follows {
+                        gaps += 1;
+                        if last_ask.map_or(true, |at| at.elapsed() > Duration::from_millis(200)) {
+                            let _ = ask.write_all(&[1]).await;
+                            last_ask = Some(std::time::Instant::now());
+                        }
+                        next = None;
+                        continue;
+                    }
+                    next = Some(record.frame_id.wrapping_add(1));
+                    let sent = i64::from_le_bytes(record.bytes[20..28].try_into().unwrap());
+                    shown.push((std::time::Instant::now(), ((now_us() - sent).max(0) / 1000) as u128));
+                }
+            }
+            (shown, gaps)
+        });
+
+        let identity = make_cert().unwrap();
+        let expected = identity.cert.clone();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        widen_buffers(&server_socket);
+        let server_addr = server_socket.local_addr().unwrap();
+        let proxy = lossy_proxy(server_addr, Duration::from_millis(20), loss_permille, link_kbps * 1000).await;
+        let host = tokio::spawn(async move {
+            let endpoint = server_endpoint(server_socket, &identity).unwrap();
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (send, recv) = connection.open_bi().await.unwrap();
+            bridge(encoder_tcp, send, recv, Some(Sharing { connection, meter })).await;
+            drop(endpoint);
+        });
+        let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        widen_buffers(&client_socket);
+        let mut endpoint = client_endpoint(client_socket, expected).unwrap();
+        let connection = connect_with_retry(&mut endpoint, proxy, Duration::from_secs(5)).await.unwrap();
+        let (send, recv) = connection.accept_bi().await.unwrap();
+        let local = tokio::net::TcpStream::connect(player_addr).await.unwrap();
+        let watcher = tokio::spawn(async move {
+            let _keep = connection;
+            bridge(local, send, recv, None).await;
+        });
+
+        let (shown, gaps) = player.await.unwrap();
+        tokio::task::spawn_blocking(move || encoder.join().unwrap()).await.unwrap();
+        host.abort();
+        watcher.abort();
+        let p95 = |mut values: Vec<u128>| {
+            values.sort_unstable();
+            values.get(values.len() * 95 / 100).copied().unwrap_or(0)
+        };
+        let half = start + run / 2;
+        let settled: Vec<u128> = shown.iter().filter(|(at, _)| *at >= half).map(|(_, ms)| *ms).collect();
+        PacedResult {
+            shown: shown.len(),
+            gaps,
+            longest_freeze_ms: shown.windows(2).map(|w| w[1].0.duration_since(w[0].0).as_millis()).max().unwrap_or(0),
+            p95_latency_ms: p95(shown.iter().map(|(_, ms)| *ms).collect()),
+            settled_shown: settled.len(),
+            settled_p95_ms: p95(settled),
+            final_kbps: final_kbps.load(Ordering::Relaxed),
+        }
+    }
+
+    /// On a link that cannot carry the chosen bitrate, following the link
+    /// keeps the picture near live; holding the bitrate lets it fall behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_bitrate_follows_a_slow_link() {
+        let fixed = paced_run(5, 5_000, 8_000, false, 10).await;
+        let adaptive = paced_run(5, 5_000, 8_000, true, 10).await;
+        println!("fixed:    {fixed:?}");
+        println!("adaptive: {adaptive:?}");
+        assert!(adaptive.final_kbps < 8_000, "{adaptive:?}");
+        assert!(adaptive.settled_p95_ms < fixed.settled_p95_ms, "{adaptive:?} {fixed:?}");
+        assert!(adaptive.settled_shown > 0, "{adaptive:?}");
+    }
+
+    /// A clean link keeps the chosen bitrate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_clean_link_keeps_the_chosen_bitrate() {
+        let clean = paced_run(0, 0, 4_000, true, 6).await;
+        println!("clean: {clean:?}");
+        assert_eq!(clean.final_kbps, 4_000, "{clean:?}");
+        assert!(clean.settled_p95_ms < 300, "{clean:?}");
+    }
+
+    /// Not a check: the real sender with and without bitrate control.
+    /// `cargo test --release --lib paced_survey -- --ignored --nocapture`
+    /// `PACED_LOSS=0,10` picks loss rates (per mille), `PACED_LINK_KBPS` the
+    /// bottleneck (default 6000, zero for none), `YATAI_CC=cubic` the old
+    /// congestion controller.
+    ///
+    /// Result on 2026-12-12, 6 Mbps link, 40 ms RTT, p95 delay over the last
+    /// six seconds of twelve, choice of 20 Mbps:
+    ///   no loss: fixed 3.1 s, following the link 0.05-0.35 s
+    ///   1% loss: fixed 3.3-4.3 s, following the link with Cubic 1.8-2.4 s,
+    ///            with BBR 0.05-0.07 s
+    /// Without a bottleneck the chosen 20 Mbps is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn paced_survey() {
+        let losses: Vec<u64> = std::env::var("PACED_LOSS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|| vec![0, 5, 10, 20, 40]);
+        // Zero is a link with loss and no speed limit.
+        let link_kbps: u64 = std::env::var("PACED_LINK_KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(6_000);
+        for loss in losses {
+            for cap in [4_000u32, 8_000, 20_000] {
+                let fixed = paced_run(loss, link_kbps, cap, false, 12).await;
+                let adaptive = paced_run(loss, link_kbps, cap, true, 12).await;
+                println!(
+                    "link {:>2} Mbps loss {:>4.1}% cap {:>2} Mbps | fixed: shown {:>3} gaps {:>3} freeze {:>4} ms p95 {:>5} ms settled p95 {:>5} ms | adaptive: shown {:>3} gaps {:>3} freeze {:>4} ms p95 {:>5} ms settled p95 {:>5} ms end {:>5} kbps",
+                    link_kbps / 1000, loss as f64 / 10.0, cap / 1000,
+                    fixed.shown, fixed.gaps, fixed.longest_freeze_ms, fixed.p95_latency_ms, fixed.settled_p95_ms,
+                    adaptive.shown, adaptive.gaps, adaptive.longest_freeze_ms, adaptive.p95_latency_ms, adaptive.settled_p95_ms,
+                    adaptive.final_kbps
+                );
+            }
+        }
+    }
+
     /// Not a check: prints both paths across loss rates and bitrates.
     /// `cargo test --release --lib lossy_survey -- --ignored --nocapture`
     ///
@@ -1668,6 +1970,7 @@ mod tests {
     /// 124 vs 237 frames shown, 1.1 s vs 0.2 s freeze), while the single
     /// stream shows every frame 2-4 s late. Per-frame streams only pay off once
     /// the bitrate follows the link, which is why production keeps the single stream.
+    /// Those numbers were taken with Cubic, before BBR became the default.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn lossy_survey() {

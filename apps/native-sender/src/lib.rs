@@ -11,6 +11,7 @@ mod decode_windows;
 mod encoder;
 mod frames;
 mod h264;
+mod link;
 mod noise;
 mod picture;
 mod present_gl;

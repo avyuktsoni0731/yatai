@@ -98,9 +98,13 @@ The two apps exchange addresses on the LiveKit data channel and try to punch a d
 
 On the direct path, frames travel in order on one QUIC stream. A lost packet holds back the frames behind it until it is resent. Nothing is skipped, but on a weak link the picture can fall seconds behind. The direct socket asks the OS for a 4 MB receive buffer and a 1 MB send buffer, so a keyframe burst at high bitrate is not dropped by the OS before QUIC sees it.
 
+The sharer keeps that delay short by following the link (`src/link.rs`). Every quarter second the sharing bridge checks whether it waited on QUIC for most of that time. Half a second of waiting means the link is slower than the encoder, and the rate QUIC actually delivered, minus resent packets, goes to the share loop. The encoder then aims at 80% of it at once, keeping the frame rate. At the 1.5 Mbps floor, a link that still carries less halves the frame rate, down to 15. The usual climb tries higher again after five clear seconds. QUIC's own queue is held to twice its congestion window, and the loopback pipe from the encoder to 256 KB, so a slow link backs up into the encoder rather than into seconds of old pictures. The direct path uses BBR, not Cubic. Cubic halves its rate on every lost packet, so a lossy hotspot carried a fraction of what it could. `YATAI_CC=cubic` brings Cubic back for comparison.
+
+In a simulator (`paced_survey`: a 6 Mbps link with 40 ms round trip and 20 Mbps chosen), a fixed bitrate left the picture 3 to 4 s behind. Following the link brought that to 0.05–0.35 s with no loss. With 1% loss it was 0.05–0.07 s with BBR and about 2 s with Cubic. Without a bottleneck the chosen 20 Mbps is kept. None of this has been measured on a real call yet.
+
 `src/frames.rs` holds a second transport that sends one QUIC stream per frame and skips a frame that is late. It is switched off: `production_alpn()` offers only the single-stream protocol, and builds with and without it fall back to the single stream. On a simulated 40 ms link with 1% loss at about 5 Mbps, it showed 124 of 240 frames with a 1.1 s freeze, where the single stream showed 237 frames about 2.5 s late. Skipping frames only helps once the bitrate follows what the link can carry. To compare the two paths, run `cargo test --release --lib lossy_survey -- --ignored --nocapture` in `apps/native-sender`.
 
-Repeated loss eases the bitrate. The floor is 800 kbps. Frame rate is not reduced to recover. A keyframe is requested when the handoff is busy.
+On the screen track, repeated loss eases the bitrate. The floor is 800 kbps. Frame rate is not reduced to recover. A keyframe is requested when the handoff is busy.
 
 ## 3. System
 

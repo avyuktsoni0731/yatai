@@ -2130,6 +2130,8 @@ async fn share_loop(
     let mut need_key = true;
     let mut last_key = Instant::now() - KEY_REQUEST_GAP;
     let mut adapt = PictureAdapt::new(config.bitrate_kbps, config.target_fps);
+    // A report left from an earlier share is about a link that is gone.
+    let _ = crate::link::SHARE_LINK.take();
     let mut last_timestamp_us = 0i64;
     let mut audio_open = true;
     let mut audio_noted = false;
@@ -2213,6 +2215,9 @@ async fn share_loop(
                 }
                 if picture.take_keyframe() {
                     request_key(&encoder, &mut last_key);
+                }
+                if let Some(link_bps) = crate::link::SHARE_LINK.take() {
+                    fit_link(&encoder, &mut adapt, link_bps, room_ready);
                 }
                 picture.offer(&unit.payload, unit.keyframe, timestamp_us, unit.cursor);
                 if unit.captured_at.elapsed() > MAX_FRAME_AGE {
@@ -2358,6 +2363,26 @@ fn request_key(encoder: &ScreenEncoder, last_key: &mut Instant) {
     if last_key.elapsed() >= KEY_REQUEST_GAP {
         encoder.request_keyframe();
         *last_key = Instant::now();
+    }
+}
+
+/// The direct link is slower than the picture. The screen track has its own
+/// aim, so this only applies while the picture goes direct.
+fn fit_link(encoder: &ScreenEncoder, adapt: &mut PictureAdapt, link_bps: u64, room_ready: bool) {
+    if room_ready {
+        return;
+    }
+    let pace = adapt.fit(link_bps);
+    if pace.changed {
+        encoder.set_bitrate_bps(pace.bps);
+        encoder.set_fps(pace.fps);
+        note_log(&format!(
+            "share pace: {} {}kbps {}fps (link {}kbps)",
+            pace.reason,
+            pace.bps / 1000,
+            pace.fps,
+            link_bps / 1000
+        ));
     }
 }
 
