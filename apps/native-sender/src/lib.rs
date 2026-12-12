@@ -9,6 +9,7 @@ mod decode_macos;
 #[cfg(target_os = "windows")]
 mod decode_windows;
 mod encoder;
+mod frames;
 mod h264;
 mod noise;
 mod picture;

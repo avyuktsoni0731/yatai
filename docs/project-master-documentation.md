@@ -96,6 +96,10 @@ flowchart TD
 
 The two apps exchange addresses on the LiveKit data channel and try to punch a direct QUIC connection. The video bytes do not go through the account service on that path. When the punch does not open, capture continues and the other app watches the LiveKit screen-share track instead.
 
+On the direct path, frames travel in order on one QUIC stream. A lost packet holds back the frames behind it until it is resent. Nothing is skipped, but on a weak link the picture can fall seconds behind. The direct socket asks the OS for a 4 MB receive buffer and a 1 MB send buffer, so a keyframe burst at high bitrate is not dropped by the OS before QUIC sees it.
+
+`src/frames.rs` holds a second transport that sends one QUIC stream per frame and skips a frame that is late. It is switched off: `production_alpn()` offers only the single-stream protocol, and builds with and without it fall back to the single stream. On a simulated 40 ms link with 1% loss at about 5 Mbps, it showed 124 of 240 frames with a 1.1 s freeze, where the single stream showed 237 frames about 2.5 s late. Skipping frames only helps once the bitrate follows what the link can carry. To compare the two paths, run `cargo test --release --lib lossy_survey -- --ignored --nocapture` in `apps/native-sender`.
+
 Repeated loss eases the bitrate. The floor is 800 kbps. Frame rate is not reduced to recover. A keyframe is requested when the handoff is busy.
 
 ## 3. System

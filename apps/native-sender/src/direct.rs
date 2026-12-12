@@ -209,13 +209,23 @@ pub async fn follow(
     let local = tokio::net::TcpStream::connect(playback)
         .await
         .context("picture direct: playback pipe")?;
-    log_line("picture direct: picture stream open");
+    let per_frame = crate::frames::negotiated(&connection);
+    log_line(if per_frame {
+        "picture direct: picture stream open, one stream per frame"
+    } else {
+        "picture direct: picture stream open"
+    });
     // The host repeats its card once a second while it is sharing. When those
     // cards stop, this picture is over. Closing here lets the watcher drop the
     // frozen frame and accept the next share without leaving the room.
     let mut last_host = tokio::time::Instant::now();
+    let frames_connection = connection.clone();
     let mut bridge_task = tokio::spawn(async move {
-        bridge(local, send, recv).await;
+        if per_frame {
+            crate::frames::receive(local, frames_connection, send, recv).await;
+        } else {
+            bridge(local, send, recv).await;
+        }
     });
     loop {
         tokio::select! {
@@ -441,8 +451,17 @@ async fn serve(
                 tcp,
                 prelude,
             } => {
-                log_line("picture direct: carrying the picture");
-                if !prelude.is_empty() && send.write_all(&prelude).await.is_err() {
+                let per_frame = crate::frames::negotiated(&connection);
+                log_line(if per_frame {
+                    "picture direct: carrying the picture, one stream per frame"
+                } else {
+                    "picture direct: carrying the picture"
+                });
+                // The first write makes the stream visible to the watcher. The
+                // per-frame path sends one hello byte; the older path, the
+                // held picture bytes.
+                let first: &[u8] = if per_frame { &[crate::frames::HELLO] } else { &prelude };
+                if !first.is_empty() && send.write_all(first).await.is_err() {
                     log_line("picture direct: direct send failed, using the screen track");
                     drop(send);
                     drop(recv);
@@ -452,8 +471,12 @@ async fn serve(
                 } else {
                     room_media.store(false, Ordering::Release);
                     publish_mode(&participant, MEDIA_DIRECT).await;
-                    let _connection = connection;
-                    bridge(tcp, send, recv).await;
+                    if per_frame {
+                        crate::frames::send(tcp, prelude, connection, send, recv).await;
+                    } else {
+                        let _connection = connection;
+                        bridge(tcp, send, recv).await;
+                    }
                     log_line("picture direct: picture stopped");
                 }
             }
@@ -837,8 +860,19 @@ async fn bridge(local: tokio::net::TcpStream, mut send: quinn::SendStream, mut r
     tokio::join!(to_remote, to_local);
 }
 
+/// The system default UDP buffers are small (about 64 KB on Windows). A
+/// keyframe at 20 Mbps arrives as a burst of hundreds of packets, and what
+/// does not fit is dropped by the OS before QUIC sees it, which QUIC then reads
+/// as congestion. The OS caps these values; a refusal leaves the default.
+fn widen_buffers(socket: &UdpSocket) {
+    let reference = socket2::SockRef::from(socket);
+    let _ = reference.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = reference.set_send_buffer_size(1024 * 1024);
+}
+
 fn prepare() -> Result<(UdpSocket, Vec<SocketAddr>)> {
     let socket = UdpSocket::bind("0.0.0.0:0").context("udp bind")?;
+    widen_buffers(&socket);
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .ok();
@@ -1088,6 +1122,12 @@ fn transport() -> Arc<quinn::TransportConfig> {
     transport.receive_window(window);
     transport.stream_receive_window(window);
     transport.send_window(1024 * 1024);
+    // The per-frame path opens a stream for every frame and audio packet:
+    // about 110 a second, each open until the watcher has read it.
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(512));
+    // Streams of equal priority leave in the order they were written, so
+    // frames are not interleaved and a healthy link delivers them in order.
+    transport.send_fairness(false);
     Arc::new(transport)
 }
 
@@ -1101,7 +1141,7 @@ fn server_endpoint(socket: UdpSocket, identity: &Identity) -> Result<quinn::Endp
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .context("tls certificate")?;
-    crypto.alpn_protocols = vec![b"dcmax".to_vec()];
+    crypto.alpn_protocols = crate::frames::production_alpn();
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
             .map_err(|err| anyhow::anyhow!("quic server: {err}"))?,
@@ -1117,6 +1157,10 @@ fn server_endpoint(socket: UdpSocket, identity: &Identity) -> Result<quinn::Endp
 }
 
 fn client_endpoint(socket: UdpSocket, expected: Vec<u8>) -> Result<quinn::Endpoint> {
+    client_endpoint_with(socket, expected, crate::frames::production_alpn())
+}
+
+fn client_endpoint_with(socket: UdpSocket, expected: Vec<u8>, alpn: Vec<Vec<u8>>) -> Result<quinn::Endpoint> {
     let provider = provider();
     let verifier = Arc::new(PinCert {
         expected,
@@ -1128,7 +1172,7 @@ fn client_endpoint(socket: UdpSocket, expected: Vec<u8>) -> Result<quinn::Endpoi
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    crypto.alpn_protocols = vec![b"dcmax".to_vec()];
+    crypto.alpn_protocols = alpn;
     let mut client = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
             .map_err(|err| anyhow::anyhow!("quic client: {err}"))?,
@@ -1314,5 +1358,330 @@ mod tests {
         assert!(bytes.starts_with(&newer));
         assert!(!bytes.windows(3).any(|win| win == b"old"));
         assert!(!bytes.windows(4).any(|win| win == b"next"));
+    }
+
+    // ---- Lossy-link comparison of the single stream and per-frame streams ----
+
+    const LOSSY_FRAMES: u32 = 240;
+    const LOSSY_FPS_MS: u64 = 16;
+
+    fn timed_frame(frame_id: u32, key: bool, size: usize, sent_us: i64) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(FRAME_HEADER + size);
+        bytes.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
+        bytes.push(2);
+        bytes.push(if key { FRAME_FLAG_KEY } else { 0 });
+        bytes.push(0);
+        bytes.push(0);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&(size as u32).to_le_bytes());
+        bytes.extend_from_slice(&frame_id.to_le_bytes());
+        bytes.extend_from_slice(&sent_us.to_le_bytes());
+        bytes.extend((0..size).map(|i| (i % 253) as u8));
+        bytes
+    }
+
+    /// Forwards UDP between one client and `server`, with a fixed delay each
+    /// way and bursty loss once the handshake is done. Packets leave one at a
+    /// time from a queue, so the proxy itself never overflows a socket buffer.
+    async fn lossy_proxy(server: SocketAddr, delay: Duration, loss_permille: u64) -> SocketAddr {
+        let std_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        widen_buffers(&std_socket);
+        std_socket.set_nonblocking(true).unwrap();
+        let socket = Arc::new(tokio::net::UdpSocket::from_std(std_socket).unwrap());
+        let addr = socket.local_addr().unwrap();
+        let (queue_tx, mut queue_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, SocketAddr, Vec<u8>)>();
+        let out = Arc::clone(&socket);
+        tokio::spawn(async move {
+            while let Some((at, to, packet)) = queue_rx.recv().await {
+                tokio::time::sleep_until(at).await;
+                for _ in 0..50 {
+                    match out.send_to(&packet, to).await {
+                        Ok(_) => break,
+                        // macOS answers a full send buffer with ENOBUFS.
+                        Err(_) => tokio::time::sleep(Duration::from_micros(200)).await,
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut client: Option<SocketAddr> = None;
+            let mut seen = 0u64;
+            let mut rng = 0x2545_F491_4F6C_DD1Du64;
+            let mut burst = false;
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((size, from)) = socket.recv_from(&mut buf).await else { return };
+                let to = if from == server {
+                    match client { Some(c) => c, None => continue }
+                } else {
+                    client = Some(from);
+                    server
+                };
+                seen += 1;
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let roll = rng % 1000;
+                // A drop is followed by another drop half the time, so the
+                // average loss is about `loss_permille`, in bursts.
+                let drop = seen > 60 && if burst { roll < 500 } else { roll < loss_permille / 2 };
+                burst = drop;
+                if drop {
+                    continue;
+                }
+                let _ = queue_tx.send((tokio::time::Instant::now() + delay, to, buf[..size].to_vec()));
+            }
+        });
+        addr
+    }
+
+    #[derive(Debug)]
+    struct LossyResult {
+        per_frame: bool,
+        shown: usize,
+        skipped: usize,
+        key_requests: usize,
+        longest_freeze_ms: u128,
+        p95_latency_ms: u128,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Link {
+        loss_permille: u64,
+        delta: usize,
+        key: usize,
+    }
+
+    const EVERYDAY: Link = Link { loss_permille: 10, delta: 6_000, key: 30_000 };
+
+    async fn lossy_run(client_alpn: Vec<Vec<u8>>, server_alpn: Vec<Vec<u8>>, link: Link) -> LossyResult {
+        use crate::frames::{Kind, Splitter};
+        let start = std::time::Instant::now();
+        let now_us = move || start.elapsed().as_micros() as i64;
+
+        // Sharer: the "encoder" writes records into the local pipe the bridge reads.
+        let encoder_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let encoder_addr = encoder_listener.local_addr().unwrap();
+        let key_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = Arc::clone(&key_requests);
+        let encoder = tokio::spawn(async move {
+            let stream = tokio::net::TcpStream::connect(encoder_addr).await.unwrap();
+            let (mut back, mut out) = stream.into_split();
+            let want_key = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&want_key);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(size) = back.read(&mut buf).await {
+                    if size == 0 { break; }
+                    requests.fetch_add(size, Ordering::Relaxed);
+                    flag.store(true, Ordering::Release);
+                }
+            });
+            let mut tick = tokio::time::interval(Duration::from_millis(LOSSY_FPS_MS));
+            for id in 0..LOSSY_FRAMES {
+                tick.tick().await;
+                let key = id % 60 == 0 || want_key.swap(false, Ordering::AcqRel);
+                let size = if key { link.key } else { link.delta };
+                if out.write_all(&timed_frame(id, key, size, now_us())).await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        });
+        let (encoder_tcp, _) = encoder_listener.accept().await.unwrap();
+
+        // Watcher: the "player" checks continuity the way the desktop watcher does.
+        let player_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let player_addr = player_listener.local_addr().unwrap();
+        let player = tokio::spawn(async move {
+            let (stream, _) = player_listener.accept().await.unwrap();
+            let (mut input, mut ask) = stream.into_split();
+            let mut splitter = Splitter::default();
+            let mut next: Option<u32> = None;
+            let mut last_ask: Option<std::time::Instant> = None;
+            let mut shown_at: Vec<std::time::Instant> = Vec::new();
+            let mut latencies: Vec<u128> = Vec::new();
+            let mut skipped = 0usize;
+            let mut buf = vec![0u8; 64 * 1024];
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(LOSSY_FRAMES as u64 * LOSSY_FPS_MS + 2500);
+            loop {
+                let read = tokio::time::timeout_at(deadline, input.read(&mut buf)).await;
+                let Ok(Ok(size)) = read else { break };
+                if size == 0 { break; }
+                splitter.push(&buf[..size]);
+                while let Some(record) = splitter.next_record() {
+                    if record.kind == Kind::Audio { continue; }
+                    let key = record.kind == Kind::Key;
+                    let follows = match next { Some(expected) => record.frame_id == expected, None => key };
+                    if !key && !follows {
+                        skipped += 1;
+                        if last_ask.map_or(true, |at| at.elapsed() > Duration::from_millis(ask_gap_ms())) {
+                            let _ = ask.write_all(&[1]).await;
+                            last_ask = Some(std::time::Instant::now());
+                        }
+                        continue;
+                    }
+                    next = Some(record.frame_id.wrapping_add(1));
+                    let sent = i64::from_le_bytes(record.bytes[20..28].try_into().unwrap());
+                    latencies.push(((now_us() - sent).max(0) / 1000) as u128);
+                    shown_at.push(std::time::Instant::now());
+                }
+            }
+            let longest = shown_at.windows(2).map(|w| w[1].duration_since(w[0]).as_millis()).max().unwrap_or(0);
+            latencies.sort_unstable();
+            let p95 = latencies.get(latencies.len() * 95 / 100).copied().unwrap_or(0);
+            (shown_at.len(), skipped, longest, p95)
+        });
+
+        // QUIC between the two, through the lossy proxy.
+        let identity = make_cert().unwrap();
+        let expected = identity.cert.clone();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        widen_buffers(&server_socket);
+        let server_addr = server_socket.local_addr().unwrap();
+        let proxy = lossy_proxy(server_addr, Duration::from_millis(20), link.loss_permille).await;
+        let (negotiated_tx, negotiated_rx) = tokio::sync::oneshot::channel();
+        let host = tokio::spawn(async move {
+            let provider = provider();
+            let cert = CertificateDer::from(identity.cert.clone());
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key.clone()));
+            let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions().unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key).unwrap();
+            crypto.alpn_protocols = server_alpn;
+            let mut server = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap(),
+            ));
+            server.transport_config(transport());
+            let endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(), Some(server), server_socket,
+                quinn::default_runtime().unwrap(),
+            ).unwrap();
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let probe = connection.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(LOSSY_FRAMES as u64 * LOSSY_FPS_MS)).await;
+                let stats = probe.stats();
+                if std::env::var("LOSSY_STATS").is_ok() {
+                    println!(
+                        "  sender quic: rtt {:?} cwnd {} lost_pkts {} sent_pkts {} congestion_events {} udp_tx {}",
+                        stats.path.rtt, stats.path.cwnd, stats.path.lost_packets, stats.path.sent_packets,
+                        stats.path.congestion_events, stats.udp_tx.bytes
+                    );
+                }
+            });
+            let per_frame = crate::frames::negotiated(&connection);
+            let _ = negotiated_tx.send(per_frame);
+            let (mut send, recv) = connection.open_bi().await.unwrap();
+            if per_frame {
+                send.write_all(&[crate::frames::HELLO]).await.unwrap();
+                crate::frames::send(encoder_tcp, Vec::new(), connection, send, recv).await;
+            } else {
+                let _keep = connection;
+                bridge(encoder_tcp, send, recv).await;
+            }
+            drop(endpoint);
+        });
+
+        let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        widen_buffers(&client_socket);
+        let mut endpoint = client_endpoint_with(client_socket, expected, client_alpn).unwrap();
+        let connection = connect_with_retry(&mut endpoint, proxy, Duration::from_secs(5)).await.unwrap();
+        let (send, recv) = connection.accept_bi().await.unwrap();
+        let local = tokio::net::TcpStream::connect(player_addr).await.unwrap();
+        let per_frame_client = crate::frames::negotiated(&connection);
+        let watcher = tokio::spawn(async move {
+            if per_frame_client {
+                crate::frames::receive(local, connection, send, recv).await;
+            } else {
+                bridge(local, send, recv).await;
+            }
+        });
+
+        let (shown, skipped, longest, p95) = player.await.unwrap();
+        let per_frame = negotiated_rx.await.unwrap();
+        assert_eq!(per_frame, per_frame_client, "both ends must agree on the path");
+        encoder.abort();
+        host.abort();
+        watcher.abort();
+        LossyResult {
+            per_frame,
+            shown,
+            skipped,
+            key_requests: key_requests.load(Ordering::Relaxed),
+            longest_freeze_ms: longest,
+            p95_latency_ms: p95,
+        }
+    }
+
+    fn ask_gap_ms() -> u64 {
+        std::env::var("ASK_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(200)
+    }
+
+    fn both() -> Vec<Vec<u8>> {
+        vec![crate::frames::ALPN_FRAMES.to_vec(), crate::frames::ALPN_LEGACY.to_vec()]
+    }
+
+    fn legacy() -> Vec<Vec<u8>> {
+        vec![crate::frames::ALPN_LEGACY.to_vec()]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_frame_streams_on_a_lossy_link() {
+        let new = lossy_run(both(), both(), EVERYDAY).await;
+        let old = lossy_run(legacy(), legacy(), EVERYDAY).await;
+        println!("new path: {new:?}");
+        println!("old path: {old:?}");
+        assert!(new.per_frame && !old.per_frame);
+        // Both paths keep the picture moving. `lossy_survey` compares them.
+        assert!(new.shown > 0 && old.shown > 0, "{new:?} {old:?}");
+        // A skipped frame is followed by a keyframe request.
+        if new.skipped > 0 {
+            assert!(new.key_requests > 0, "{new:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn new_sharer_and_old_watcher_fall_back_to_one_stream() {
+        let mixed = lossy_run(legacy(), both(), EVERYDAY).await;
+        assert!(!mixed.per_frame);
+        assert!(mixed.shown > 0, "{mixed:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn old_sharer_and_new_watcher_fall_back_to_one_stream() {
+        let mixed = lossy_run(both(), legacy(), EVERYDAY).await;
+        assert!(!mixed.per_frame);
+        assert!(mixed.shown > 0, "{mixed:?}");
+    }
+
+    /// Not a check: prints both paths across loss rates and bitrates.
+    /// `cargo test --release --lib lossy_survey -- --ignored --nocapture`
+    ///
+    /// 40 ms RTT, bursty loss, no bitrate adaptation in the test encoder.
+    /// Result on 2026-12-12: at 0-1% loss and ~2 Mbps the two paths match.
+    /// Where the bitrate is above what the loss lets QUIC carry, per-frame
+    /// streams show fewer frames with longer freezes (1% loss, ~5 Mbps:
+    /// 124 vs 237 frames shown, 1.1 s vs 0.2 s freeze), while the single
+    /// stream shows every frame 2-4 s late. Per-frame streams only pay off once
+    /// the bitrate follows the link, which is why production keeps the single stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn lossy_survey() {
+        for loss in [0u64, 5, 10, 20, 40] {
+            for (delta, key) in [(4_000usize, 20_000usize), (10_000, 50_000)] {
+                let link = Link { loss_permille: loss, delta, key };
+                let new = lossy_run(both(), both(), link).await;
+                let old = lossy_run(legacy(), legacy(), link).await;
+                println!(
+                    "loss {:>4.1}% ~{:>2} Mbps | new: shown {:>3} skip {:>3} keyreq {:>2} freeze {:>4} ms p95 {:>5} ms | old: shown {:>3} freeze {:>4} ms p95 {:>5} ms",
+                    loss as f64 / 10.0, delta * 8 * 60 / 1_000_000, new.shown, new.skipped, new.key_requests,
+                    new.longest_freeze_ms, new.p95_latency_ms, old.shown, old.longest_freeze_ms, old.p95_latency_ms
+                );
+            }
+        }
     }
 }

@@ -3153,6 +3153,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "screencapturekit",
  "serde",
