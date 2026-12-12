@@ -19,6 +19,11 @@ pub struct TokenResponse {
     pub url: String,
     #[serde(default)]
     pub relay: Option<String>,
+    /// The UDP picture relay, host:port, and this call's pass for it.
+    #[serde(default, rename = "udpRelay")]
+    pub udp_relay: Option<String>,
+    #[serde(default, rename = "relayTicket")]
+    pub relay_ticket: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

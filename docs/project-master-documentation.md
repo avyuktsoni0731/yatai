@@ -131,7 +131,6 @@ The React window cannot fetch the account service. Its content security policy i
 | `apps/desktop` | The Yatai window. Tauri 2, React, the CSS |
 | `apps/native-sender` | The call engine: LiveKit, capture, the direct picture, account client |
 | `workers/token` | The account service. `src/index.js` is the route logic. `server.js` runs it under Node |
-| `apps/web`, `apps/api` | The earlier web client and its Express API. Not what Yatai opens |
 | `docs` | This document |
 
 `apps/native-sender/vendor/webrtc-sys` is LiveKit’s WebRTC glue. Treat it as a dependency, not as product code.
@@ -279,4 +278,4 @@ In the order a new pair actually feels them:
 
 ## 8. Historical web app
 
-`apps/web` and `apps/api` are the earlier browser client: a Next.js page, an Express token server, and a local LiveKit compose file. They are not the Yatai window and they are not the production account service. The pages `test-matrix.md`, `public-launch-runbook.md`, `production-e2e-qa.md`, `native-private-beta-milestone.md`, and `native-capture-blueprint.md` describe that era. Use this document instead.
+Yatai started as a browser client: a Next.js page (`apps/web`), an Express token server (`apps/api`), and a local LiveKit compose file. Those, their Render and Railway configs, and the docs from that era were removed on 2026-12-12. They are in git history before that date.

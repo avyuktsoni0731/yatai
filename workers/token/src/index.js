@@ -938,13 +938,33 @@ async function issueToken(request, env) {
     },
   };
   const token = await signJwt(payload, env.LIVEKIT_API_SECRET);
+  const relay = await relayPass(env, roomName, identity, payload.exp);
   return Response.json({
     token,
     url: env.LIVEKIT_URL,
+    // The old TCP relay field. Older apps read it, so it stays empty.
     relay: null,
+    udpRelay: relay?.addr ?? null,
+    relayTicket: relay?.ticket ?? null,
     roomName,
     identity,
   });
+}
+
+// A pass for the UDP picture relay (relay.js) in this one room, as this one
+// person, until the LiveKit token expires. Off unless both are configured.
+async function relayPass(env, roomName, identity, exp) {
+  if (!env.RELAY_PUBLIC || !env.RELAY_SECRET) return null;
+  const body = `v1.${roomName}.${identity}.${exp}`;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(env.RELAY_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(body));
+  return { addr: env.RELAY_PUBLIC, ticket: `${body}.${base64urlBytes(Array.from(new Uint8Array(signature)))}` };
 }
 
 async function readJson(request) {

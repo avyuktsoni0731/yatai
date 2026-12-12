@@ -42,6 +42,10 @@ struct Card {
     #[serde(default)]
     addrs: Vec<String>,
     cert: String,
+    /// The sharer is registered with the picture relay and can be dialed
+    /// through it. Older apps leave it out.
+    #[serde(default)]
+    relay: bool,
 }
 
 impl Card {
@@ -76,6 +80,10 @@ pub async fn host(
         .context("address lookup")??;
     let mine = make_cert()?;
     log_line(&format!("picture direct: this app is at {}", join_addrs(&candidates)));
+    let (socket, relay) = register_owned(socket, crate::relayed::SHARER).await;
+    let keeper = relay
+        .as_ref()
+        .and_then(|pass| crate::relayed::keep(&socket, pass.clone(), crate::relayed::SHARER));
     let endpoint = server_endpoint(socket, &mine)?;
     log_line("picture direct: listening");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -86,6 +94,7 @@ pub async fn host(
         addr: candidates.first().map(|addr| addr.to_string()).unwrap_or_default(),
         addrs: candidates.iter().map(|addr| addr.to_string()).collect(),
         cert: hex(&mine.cert),
+        relay: relay.is_some(),
     };
     let payload = serde_json::to_vec(&card)?;
     let (alive_tx, alive_rx) = tokio::sync::watch::channel(true);
@@ -120,7 +129,11 @@ pub async fn host(
         }
     });
     tokio::spawn(async move {
-        serve(endpoint, listener, alive_rx, announce_tx, participant, room_media).await;
+        // Dialing through the relay starts a little after the direct tries,
+        // so the sharer waits longer before giving the picture to the room.
+        let wait = if relay.is_some() { RELAY_WAIT } else { DIRECT_WAIT };
+        serve(endpoint, listener, alive_rx, announce_tx, participant, room_media, wait).await;
+        drop(keeper);
     });
     Ok(local)
 }
@@ -189,6 +202,7 @@ pub async fn follow(
         addr: candidates.first().map(|addr| addr.to_string()).unwrap_or_default(),
         addrs: candidates.iter().map(|addr| addr.to_string()).collect(),
         cert: String::new(),
+        relay: false,
     };
     let peer = exchange(&participant, &card, &mut incoming, true).await?;
     let targets = peer.targets();
@@ -198,14 +212,23 @@ pub async fn follow(
     if !reached.is_empty() {
         log_line(&format!("picture direct: reached {}", join_addrs(&reached)));
     }
-    let mut endpoint = client_endpoint(socket, expected)?;
-    let connection = connect_first(&mut endpoint, dial_order(&reached, &targets)).await?;
+    let (socket, relay) = if peer.relay {
+        register_owned(socket, crate::relayed::WATCHER).await
+    } else {
+        (socket, None)
+    };
+    let _keeper = relay
+        .as_ref()
+        .and_then(|pass| crate::relayed::keep(&socket, pass.clone(), crate::relayed::WATCHER));
+    let endpoint = client_endpoint(socket, expected)?;
     // Open the stream before touching playback. A direct attempt that never
     // produces a stream must not sit on the player the room path needs.
-    let (send, recv) = connection
-        .accept_bi()
-        .await
-        .context("picture direct: stream")?;
+    let (connection, send, recv) = open_any(
+        &endpoint,
+        dial_order(&reached, &targets),
+        relay.map(|pass| pass.addr),
+    )
+    .await?;
     let local = tokio::net::TcpStream::connect(playback)
         .await
         .context("picture direct: playback pipe")?;
@@ -349,7 +372,7 @@ fn dial_order(reached: &[SocketAddr], targets: &[SocketAddr]) -> Vec<SocketAddr>
 }
 
 async fn connect_first(
-    endpoint: &mut quinn::Endpoint,
+    endpoint: &quinn::Endpoint,
     peers: Vec<SocketAddr>,
 ) -> Result<quinn::Connection> {
     if peers.is_empty() {
@@ -373,7 +396,7 @@ async fn connect_first(
 }
 
 async fn connect_with_retry(
-    endpoint: &mut quinn::Endpoint,
+    endpoint: &quinn::Endpoint,
     peer: SocketAddr,
     budget: Duration,
 ) -> Result<quinn::Connection> {
@@ -395,6 +418,92 @@ async fn connect_with_retry(
 }
 
 const DIRECT_WAIT: Duration = Duration::from_secs(4);
+/// How long the sharer waits for a watcher when the relay is on.
+const RELAY_WAIT: Duration = Duration::from_secs(7);
+/// The direct addresses get this long on their own before the relay is
+/// dialed too. A direct link is shorter and costs the relay nothing.
+const RELAY_HEAD_START: Duration = Duration::from_millis(1500);
+/// A connection is only the picture once the sharer opens its stream on it.
+const STREAM_WAIT: Duration = Duration::from_secs(8);
+
+/// Registers the socket with the picture relay when this call has a pass.
+async fn register_owned(socket: UdpSocket, role: u8) -> (UdpSocket, Option<crate::relayed::RelayPass>) {
+    let Some(pass) = crate::relayed::pass() else {
+        return (socket, None);
+    };
+    let attempt = tokio::task::spawn_blocking(move || {
+        let bound = crate::relayed::register(&socket, &pass, role);
+        (socket, bound.then_some(pass))
+    })
+    .await;
+    match attempt {
+        Ok((socket, Some(pass))) => {
+            log_line(&format!("picture direct: relay ready at {}", pass.addr));
+            (socket, Some(pass))
+        }
+        Ok((socket, None)) => {
+            log_line("picture direct: the relay did not answer");
+            (socket, None)
+        }
+        Err(err) => panic!("relay registration task failed: {err}"),
+    }
+}
+
+/// Dials the sharer's addresses, and after a head start the relay too. The
+/// first connection the sharer opens the picture stream on wins; the other
+/// attempt is dropped, which closes it.
+async fn open_any(
+    endpoint: &quinn::Endpoint,
+    peers: Vec<SocketAddr>,
+    relay: Option<SocketAddr>,
+) -> Result<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+    let Some(relay) = relay else {
+        let connection = connect_first(endpoint, peers).await?;
+        let (send, recv) = connection
+            .accept_bi()
+            .await
+            .context("picture direct: stream")?;
+        return Ok((connection, send, recv));
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let direct = {
+        let endpoint = endpoint.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let Ok(connection) = connect_first(&endpoint, peers).await else { return };
+            if let Ok(Ok((send, recv))) = tokio::time::timeout(STREAM_WAIT, connection.accept_bi()).await {
+                let _ = tx.send((connection, send, recv, false)).await;
+            }
+        })
+    };
+    let relayed = {
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(RELAY_HEAD_START).await;
+            log_line(&format!("picture direct: trying the relay at {relay}"));
+            let connection = match connect_with_retry(&endpoint, relay, Duration::from_secs(4)).await {
+                Ok(connection) => connection,
+                Err(err) => {
+                    log_line(&format!("picture direct: the relay did not connect ({err:#})"));
+                    return;
+                }
+            };
+            if let Ok(Ok((send, recv))) = tokio::time::timeout(STREAM_WAIT, connection.accept_bi()).await {
+                let _ = tx.send((connection, send, recv, true)).await;
+            }
+        })
+    };
+    let first = rx.recv().await;
+    direct.abort();
+    relayed.abort();
+    let Some((connection, send, recv, via_relay)) = first else {
+        bail!("picture direct: neither the direct addresses nor the relay connected");
+    };
+    if via_relay {
+        log_line("picture direct: connected through the relay");
+    }
+    Ok((connection, send, recv))
+}
 const ROOM_START: u8 = 1;
 const ROOM_MORE: u8 = 0;
 const ROOM_END: u8 = 2;
@@ -426,6 +535,7 @@ async fn serve(
     announce: tokio::sync::watch::Sender<bool>,
     participant: LocalParticipant,
     room_media: Arc<AtomicBool>,
+    wait: Duration,
 ) {
     loop {
         if !*alive.borrow() {
@@ -443,7 +553,7 @@ async fn serve(
         let Ok((tcp, _)) = accepted else {
             break;
         };
-        match choose(&endpoint, tcp, &mut alive).await {
+        match choose(&endpoint, tcp, &mut alive, wait).await {
             Choice::Direct {
                 connection,
                 mut send,
@@ -513,12 +623,13 @@ async fn choose(
     endpoint: &quinn::Endpoint,
     mut tcp: tokio::net::TcpStream,
     alive: &mut tokio::sync::watch::Receiver<bool>,
+    wait: Duration,
 ) -> Choice {
     tcp.set_nodelay(true).ok();
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel(1);
     let mut hold = Hold::default();
     let mut buf = vec![0u8; 64 * 1024];
-    let deadline = tokio::time::sleep(DIRECT_WAIT);
+    let deadline = tokio::time::sleep(wait);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
@@ -1375,7 +1486,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         let mut endpoint = client_endpoint(client_socket, expected).unwrap();
-        let connection = connect_with_retry(&mut endpoint, server_addr, Duration::from_secs(3))
+        let connection = connect_with_retry(&endpoint, server_addr, Duration::from_secs(3))
             .await
             .unwrap();
         let (mut send, mut recv) = connection.accept_bi().await.unwrap();
@@ -1417,6 +1528,84 @@ mod tests {
         assert!(bytes.starts_with(&newer));
         assert!(!bytes.windows(3).any(|win| win == b"old"));
         assert!(!bytes.windows(4).any(|win| win == b"next"));
+    }
+
+    // ---- The picture through the UDP relay ----
+
+    /// The same pairing as `workers/token/relay.js`, without tickets: one
+    /// sharer and one watcher, packets copied between them.
+    fn stand_in_relay() -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut sharer: Option<SocketAddr> = None;
+            let mut watcher: Option<SocketAddr> = None;
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((size, from)) = socket.recv_from(&mut buf) else { return };
+                let packet = &buf[..size];
+                if size >= 6 && &packet[..4] == b"YRLY" && packet[4] == 1 {
+                    if packet[5] == b'h' { sharer = Some(from) } else { watcher = Some(from) }
+                    let _ = socket.send_to(b"YRLY\x02", from);
+                    continue;
+                }
+                let to = if Some(from) == sharer { watcher } else if Some(from) == watcher { sharer } else { None };
+                if let Some(to) = to {
+                    let _ = socket.send_to(packet, to);
+                }
+            }
+        });
+        addr
+    }
+
+    /// Both apps register with the relay; the sharer's own address does not
+    /// answer, so the picture can only arrive through the relay.
+    async fn share_through(relay: SocketAddr, sharer_ticket: &str, watcher_ticket: &str) {
+        use crate::relayed::{register, RelayPass, SHARER, WATCHER};
+        let identity = make_cert().unwrap();
+        let expected = identity.cert.clone();
+        let sharer_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sharer_pass = RelayPass { addr: relay, ticket: sharer_ticket.to_string() };
+        assert!(register(&sharer_socket, &sharer_pass, SHARER), "the sharer registers");
+        let host = tokio::spawn(async move {
+            let endpoint = server_endpoint(sharer_socket, &identity).unwrap();
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, _recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"picture").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+
+        let watcher_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let watcher_pass = RelayPass { addr: relay, ticket: watcher_ticket.to_string() };
+        assert!(register(&watcher_socket, &watcher_pass, WATCHER), "the watcher registers");
+        let endpoint = client_endpoint(watcher_socket, expected).unwrap();
+        // Nothing listens here, the way a sharer behind a strict NAT looks.
+        let dead_end = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let started = std::time::Instant::now();
+        let (connection, _send, mut recv) = open_any(&endpoint, vec![dead_end], Some(relay)).await.unwrap();
+        assert_eq!(connection.remote_address(), relay);
+        let mut buf = [0u8; 7];
+        recv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"picture");
+        assert!(started.elapsed() < RELAY_WAIT, "{:?}", started.elapsed());
+        host.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_picture_goes_through_the_relay_when_the_sharer_cannot_be_reached() {
+        share_through(stand_in_relay(), "sharer", "watcher").await;
+    }
+
+    /// Against the real relay. Start it, then pass its address and two
+    /// tickets for one room:
+    /// `RELAY_ADDR=127.0.0.1:3479 SHARER_TICKET=.. WATCHER_TICKET=.. cargo test --lib real_relay -- --ignored`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn real_relay() {
+        let relay = std::env::var("RELAY_ADDR").unwrap().parse().unwrap();
+        let sharer = std::env::var("SHARER_TICKET").unwrap();
+        let watcher = std::env::var("WATCHER_TICKET").unwrap();
+        share_through(relay, &sharer, &watcher).await;
     }
 
     // ---- Lossy-link comparison of the single stream and per-frame streams ----
@@ -1663,7 +1852,7 @@ mod tests {
         let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         widen_buffers(&client_socket);
         let mut endpoint = client_endpoint_with(client_socket, expected, client_alpn).unwrap();
-        let connection = connect_with_retry(&mut endpoint, proxy, Duration::from_secs(5)).await.unwrap();
+        let connection = connect_with_retry(&endpoint, proxy, Duration::from_secs(5)).await.unwrap();
         let (send, recv) = connection.accept_bi().await.unwrap();
         let local = tokio::net::TcpStream::connect(player_addr).await.unwrap();
         let per_frame_client = crate::frames::negotiated(&connection);
@@ -1873,7 +2062,7 @@ mod tests {
         let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         widen_buffers(&client_socket);
         let mut endpoint = client_endpoint(client_socket, expected).unwrap();
-        let connection = connect_with_retry(&mut endpoint, proxy, Duration::from_secs(5)).await.unwrap();
+        let connection = connect_with_retry(&endpoint, proxy, Duration::from_secs(5)).await.unwrap();
         let (send, recv) = connection.accept_bi().await.unwrap();
         let local = tokio::net::TcpStream::connect(player_addr).await.unwrap();
         let watcher = tokio::spawn(async move {

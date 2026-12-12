@@ -1914,6 +1914,7 @@ async fn connect(settings: &CallSettings, stage: Arc<Stage>) -> Result<(Joined, 
     )
     .await
     .context("Could not join this room")?;
+    crate::relayed::set_pass(token.udp_relay.as_deref(), token.relay_ticket.as_deref());
     let audio = PlatformAudio::new().context("Could not open the microphone")?;
     let voice_warning = if voice_ready() {
         None

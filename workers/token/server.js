@@ -3,6 +3,8 @@
 
 import http from "node:http";
 import { WebSocketServer } from "ws";
+import { randomBytes } from "node:crypto";
+import { startRelay } from "./relay.js";
 
 const SOCKET = Symbol("yataiSocket");
 const NativeResponse = globalThis.Response;
@@ -67,7 +69,17 @@ const env = {
   LIVEKIT_API_SECRET: process.env.LIVEKIT_API_SECRET,
   LIVEKIT_URL: process.env.LIVEKIT_URL,
   SHARED_DB: true,
+  // host:port the apps send relay packets to, e.g. 139.84.169.253:3479. The
+  // relay listens on RELAY_PORT. Without both the relay stays off and /token
+  // gives no relay pass.
+  RELAY_PUBLIC: process.env.RELAY_PUBLIC,
+  RELAY_SECRET: process.env.RELAY_PORT ? process.env.RELAY_SECRET || randomBytes(32).toString("hex") : undefined,
 };
+
+if (process.env.RELAY_PORT && env.RELAY_PUBLIC) {
+  const relay = await startRelay({ port: Number(process.env.RELAY_PORT), secret: env.RELAY_SECRET });
+  console.log(`relay: listening on udp ${relay.port}, apps are told ${env.RELAY_PUBLIC}`);
+}
 
 // Per-address limits for the routes someone would hammer to guess passwords,
 // make accounts in bulk, or walk the user list. nginx appends the caller's
