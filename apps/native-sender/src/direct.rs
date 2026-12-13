@@ -239,9 +239,19 @@ pub async fn follow(
         "picture direct: picture stream open"
     });
     // The host repeats its card once a second while it is sharing. When those
-    // cards stop, this picture is over. Closing here lets the watcher drop the
-    // frozen frame and accept the next share without leaving the room.
+    // cards stop and the link has gone quiet too, this picture is over.
+    // Closing here lets the watcher drop the frozen frame and accept the next
+    // share without leaving the room. A sharer that stops on purpose closes
+    // the connection itself; this is for one that vanished. The cards come
+    // through the LiveKit server, so they can be late while the picture is
+    // fine, and a hotspot can go silent for seconds and come back: closing
+    // after 2.5 s of quiet turned such a pause into a dropped share.
     let mut last_host = tokio::time::Instant::now();
+    let mut told_late = false;
+    let mut probe = tokio::time::interval(LINK_PROBE);
+    let mut seen_datagrams = connection.stats().udp_rx.datagrams;
+    let mut link_moved = tokio::time::Instant::now();
+    let mut silent_from: Option<tokio::time::Instant> = None;
     let frames_connection = connection.clone();
     let mut bridge_task = tokio::spawn(async move {
         if per_frame {
@@ -254,7 +264,7 @@ pub async fn follow(
         tokio::select! {
             finished = &mut bridge_task => {
                 if let Err(err) = finished {
-                    eprintln!("picture direct: picture task stopped ({err})");
+                    log_line(&format!("picture direct: picture task stopped ({err})"));
                 }
                 break;
             }
@@ -266,9 +276,32 @@ pub async fn follow(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(last_host + Duration::from_millis(2500)) => {
-                connection.close(0u32.into(), b"share ended");
-                break;
+            _ = probe.tick() => {
+                let now = tokio::time::Instant::now();
+                let datagrams = connection.stats().udp_rx.datagrams;
+                if datagrams.saturating_sub(seen_datagrams) >= LIVE_DATAGRAMS {
+                    if let Some(from) = silent_from.take() {
+                        log_line(&format!(
+                            "picture direct: the link was silent for {} ms, the picture is back",
+                            now.duration_since(from).as_millis()
+                        ));
+                    }
+                    link_moved = now;
+                } else if silent_from.is_none() && now.duration_since(link_moved) >= LINK_QUIET {
+                    silent_from = Some(link_moved);
+                    log_line("picture direct: nothing has arrived from the sharer for a second");
+                }
+                seen_datagrams = datagrams;
+                let cards_late = now.duration_since(last_host) >= HOST_SILENCE;
+                if cards_late && now.duration_since(link_moved) >= LINK_SILENCE {
+                    log_line("picture direct: no cards and no picture, the share is over");
+                    connection.close(0u32.into(), b"share ended");
+                    break;
+                }
+                if cards_late && silent_from.is_none() && !told_late {
+                    told_late = true;
+                    log_line("picture direct: the sharer's cards are late, the picture is still arriving");
+                }
             }
         }
     }
@@ -371,30 +404,6 @@ fn dial_order(reached: &[SocketAddr], targets: &[SocketAddr]) -> Vec<SocketAddr>
     order
 }
 
-async fn connect_first(
-    endpoint: &quinn::Endpoint,
-    peers: Vec<SocketAddr>,
-) -> Result<quinn::Connection> {
-    if peers.is_empty() {
-        bail!("the other app did not share an address");
-    }
-    let mut last = anyhow::anyhow!("picture direct: handshake failed");
-    for peer in peers {
-        println!("picture direct: trying {peer}");
-        match connect_with_retry(endpoint, peer, Duration::from_secs(2)).await {
-            Ok(connection) => {
-                println!("picture direct: connected via {peer}");
-                return Ok(connection);
-            }
-            Err(err) => {
-                eprintln!("picture direct: {peer} did not connect ({err:#})");
-                last = err;
-            }
-        }
-    }
-    Err(last)
-}
-
 async fn connect_with_retry(
     endpoint: &quinn::Endpoint,
     peer: SocketAddr,
@@ -408,7 +417,7 @@ async fn connect_with_retry(
         match tokio::time::timeout(Duration::from_secs(2), connecting).await {
             Ok(Ok(connection)) => return Ok(connection),
             Ok(Err(err)) if tokio::time::Instant::now() < deadline => {
-                eprintln!("picture direct: handshake retry ({err})");
+                log_line(&format!("picture direct: handshake retry ({err})"));
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             Ok(Err(err)) => return Err(err).context("picture direct: handshake failed"),
@@ -425,6 +434,23 @@ const RELAY_WAIT: Duration = Duration::from_secs(7);
 const RELAY_HEAD_START: Duration = Duration::from_millis(1500);
 /// A connection is only the picture once the sharer opens its stream on it.
 const STREAM_WAIT: Duration = Duration::from_secs(8);
+/// Each further address of the sharer is dialed this much later, so a LAN
+/// address that answers at once wins before a slower path is tried.
+const DIAL_STEP: Duration = Duration::from_millis(150);
+/// How long one address gets. The sharer waits DIRECT_WAIT in all.
+const DIAL_BUDGET: Duration = Duration::from_secs(3);
+/// The sharer's cards count as late after this long.
+const HOST_SILENCE: Duration = Duration::from_millis(2500);
+/// Late cards and a link this quiet end the share.
+const LINK_SILENCE: Duration = Duration::from_secs(10);
+/// The watcher looks at the link this often.
+const LINK_PROBE: Duration = Duration::from_millis(500);
+/// Datagrams in one LINK_PROBE that mean the picture is still coming. A live
+/// share carries about 25 audio packets in that time even on a still screen;
+/// keep-alives are one every 5 s.
+const LIVE_DATAGRAMS: u64 = 3;
+/// A link quiet this long is logged, and again when it comes back.
+const LINK_QUIET: Duration = Duration::from_secs(1);
 
 /// Registers the socket with the picture relay when this call has a pass.
 async fn register_owned(socket: UdpSocket, role: u8) -> (UdpSocket, Option<crate::relayed::RelayPass>) {
@@ -449,55 +475,55 @@ async fn register_owned(socket: UdpSocket, role: u8) -> (UdpSocket, Option<crate
     }
 }
 
-/// Dials the sharer's addresses, and after a head start the relay too. The
-/// first connection the sharer opens the picture stream on wins; the other
-/// attempt is dropped, which closes it.
+/// Dials every address of the sharer at once, the likeliest first by a short
+/// step, and after a head start the relay too. Trying them one after another
+/// spent two seconds on each dead address (another network's LAN, ZeroTier),
+/// so on a hotspot the working one came after the sharer had given up.
+/// Several may connect; the sharer opens the picture stream on only one, and
+/// that one wins. The rest are dropped, which closes them.
 async fn open_any(
     endpoint: &quinn::Endpoint,
     peers: Vec<SocketAddr>,
     relay: Option<SocketAddr>,
 ) -> Result<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
-    let Some(relay) = relay else {
-        let connection = connect_first(endpoint, peers).await?;
-        let (send, recv) = connection
-            .accept_bi()
-            .await
-            .context("picture direct: stream")?;
-        return Ok((connection, send, recv));
-    };
-    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-    let direct = {
+    if peers.is_empty() && relay.is_none() {
+        bail!("the other app did not share an address");
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let mut tasks = Vec::new();
+    let dials = peers
+        .into_iter()
+        .enumerate()
+        .map(|(index, peer)| (peer, DIAL_STEP * index as u32, false))
+        .chain(relay.map(|relay| (relay, RELAY_HEAD_START, true)));
+    for (peer, delay, via_relay) in dials {
         let endpoint = endpoint.clone();
         let tx = tx.clone();
-        tokio::spawn(async move {
-            let Ok(connection) = connect_first(&endpoint, peers).await else { return };
-            if let Ok(Ok((send, recv))) = tokio::time::timeout(STREAM_WAIT, connection.accept_bi()).await {
-                let _ = tx.send((connection, send, recv, false)).await;
-            }
-        })
-    };
-    let relayed = {
-        let endpoint = endpoint.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(RELAY_HEAD_START).await;
-            log_line(&format!("picture direct: trying the relay at {relay}"));
-            let connection = match connect_with_retry(&endpoint, relay, Duration::from_secs(4)).await {
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let what = if via_relay { "the relay at " } else { "" };
+            log_line(&format!("picture direct: trying {what}{peer}"));
+            let budget = if via_relay { Duration::from_secs(4) } else { DIAL_BUDGET };
+            let connection = match connect_with_retry(&endpoint, peer, budget).await {
                 Ok(connection) => connection,
                 Err(err) => {
-                    log_line(&format!("picture direct: the relay did not connect ({err:#})"));
+                    log_line(&format!("picture direct: {what}{peer} did not connect ({err:#})"));
                     return;
                 }
             };
+            log_line(&format!("picture direct: connected via {what}{peer}"));
             if let Ok(Ok((send, recv))) = tokio::time::timeout(STREAM_WAIT, connection.accept_bi()).await {
-                let _ = tx.send((connection, send, recv, true)).await;
+                let _ = tx.send((connection, send, recv, via_relay)).await;
             }
-        })
-    };
+        }));
+    }
+    drop(tx);
     let first = rx.recv().await;
-    direct.abort();
-    relayed.abort();
+    for task in &tasks {
+        task.abort();
+    }
     let Some((connection, send, recv, via_relay)) = first else {
-        bail!("picture direct: neither the direct addresses nor the relay connected");
+        bail!("picture direct: no address of the other app connected");
     };
     if via_relay {
         log_line("picture direct: connected through the relay");
@@ -644,20 +670,23 @@ async fn choose(
                     return Choice::Stop;
                 };
                 let tx = ready_tx.clone();
+                let from = incoming.remote_address();
+                log_line(&format!("picture direct: watcher knocked from {from}"));
                 tokio::spawn(async move {
-                    let Ok(connection) = tokio::time::timeout(Duration::from_secs(3), incoming).await else {
-                        return;
-                    };
-                    let Ok(connection) = connection else {
-                        return;
-                    };
-                    let _ = tx.try_send(connection);
+                    match tokio::time::timeout(Duration::from_secs(3), incoming).await {
+                        Ok(Ok(connection)) => {
+                            let _ = tx.try_send(connection);
+                        }
+                        Ok(Err(err)) => log_line(&format!("picture direct: handshake from {from} failed ({err})")),
+                        Err(_) => log_line(&format!("picture direct: handshake from {from} timed out")),
+                    }
                 });
             }
             ready = ready_rx.recv() => {
                 let Some(connection) = ready else {
                     continue;
                 };
+                let from = connection.remote_address();
                 match open_picture(connection).await {
                     Some(opened) => {
                         return Choice::Direct {
@@ -668,7 +697,7 @@ async fn choose(
                             prelude: hold.take_for_send(),
                         };
                     }
-                    None => {}
+                    None => log_line(&format!("picture direct: {from} connected but the picture stream did not open")),
                 }
             }
             read = tcp.read(&mut buf) => match read {
@@ -972,7 +1001,7 @@ async fn bridge(
             };
             let started = std::time::Instant::now();
             if send.write_all(&buf[..size]).await.is_err() {
-                eprintln!("picture direct: send stopped after {sent} bytes");
+                log_line(&format!("picture direct: send stopped after {sent} bytes"));
                 break;
             }
             if let Some(sharing) = &sharing {
@@ -1003,7 +1032,7 @@ async fn bridge(
             match recv.read(&mut buf).await {
                 Ok(Some(size)) if size > 0 => {
                     if writer.write_all(&buf[..size]).await.is_err() {
-                        eprintln!("picture direct: playback write stopped after {received} bytes");
+                        log_line(&format!("picture direct: playback write stopped after {received} bytes"));
                         break;
                     }
                     if received == 0 {
@@ -1013,7 +1042,7 @@ async fn bridge(
                 }
                 Ok(_) => break,
                 Err(err) => {
-                    eprintln!("picture direct: receive stopped after {received} bytes ({err})");
+                    log_line(&format!("picture direct: receive stopped after {received} bytes ({err})"));
                     break;
                 }
             }
@@ -1043,7 +1072,7 @@ fn prepare() -> Result<(UdpSocket, Vec<SocketAddr>)> {
     match stun_mapped(&socket) {
         Ok(mapped) if mapped.is_ipv4() && !candidates.contains(&mapped) => candidates.push(mapped),
         Ok(_) => {}
-        Err(err) => eprintln!("picture direct: public address unavailable ({err:#})"),
+        Err(err) => log_line(&format!("picture direct: public address unavailable ({err:#})")),
     }
     candidates.sort_by_key(rank);
     candidates.dedup();
@@ -1596,6 +1625,35 @@ mod tests {
         share_through(stand_in_relay(), "sharer", "watcher").await;
     }
 
+    /// Dead addresses listed first (another network's LAN, ZeroTier) must not
+    /// hold back a working one. One after another, each cost two seconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dead_address_does_not_delay_a_working_one() {
+        let identity = make_cert().unwrap();
+        let expected = identity.cert.clone();
+        let sharer_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sharer_addr = sharer_socket.local_addr().unwrap();
+        let sharer = tokio::spawn(async move {
+            let endpoint = server_endpoint(sharer_socket, &identity).unwrap();
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, _recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"picture").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        // Bound and never read: packets to it vanish, like a far LAN address.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peers = vec![silent.local_addr().unwrap(), sharer_addr];
+        let endpoint = client_endpoint(UdpSocket::bind("127.0.0.1:0").unwrap(), expected).unwrap();
+        let started = std::time::Instant::now();
+        let (_connection, _send, mut recv) = open_any(&endpoint, peers, None).await.unwrap();
+        let mut got = [0u8; 7];
+        recv.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"picture");
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        sharer.abort();
+        drop(silent);
+    }
+
     /// Against the real relay. Start it, then pass its address and two
     /// tickets for one room:
     /// `RELAY_ADDR=127.0.0.1:3479 SHARER_TICKET=.. WATCHER_TICKET=.. cargo test --lib real_relay -- --ignored`
@@ -1606,6 +1664,87 @@ mod tests {
         let sharer = std::env::var("SHARER_TICKET").unwrap();
         let watcher = std::env::var("WATCHER_TICKET").unwrap();
         share_through(relay, &sharer, &watcher).await;
+    }
+
+    /// Two machines, same settings as the app. On the sharer:
+    /// `LAN_PORT=47999 cargo test --release --lib lan_host -- --ignored --nocapture`
+    /// It prints the certificate; give it to the watcher as LAN_CERT with
+    /// LAN_PEER=<sharer ip>:47999 and run `lan_watch`.
+    #[tokio::test]
+    #[ignore]
+    async fn lan_host() {
+        // LAN_PORT=app takes the app's own path: STUN lookup and candidates.
+        let socket = if std::env::var("LAN_PORT").unwrap() == "app" {
+            let (socket, candidates) = prepare().unwrap();
+            println!("LAN_ADDRS={}", join_addrs(&candidates).replace(' ', ""));
+            socket
+        } else {
+            let port: u16 = std::env::var("LAN_PORT").unwrap().parse().unwrap();
+            let socket = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+            if std::env::var("LAN_NARROW").is_err() {
+                widen_buffers(&socket);
+            }
+            socket
+        };
+        let identity = make_cert().unwrap();
+        println!("LAN_CERT={}", hex(&identity.cert));
+        let endpoint = server_endpoint(socket, &identity).unwrap();
+        let until = tokio::time::Instant::now() + Duration::from_secs(120);
+        while let Ok(Some(incoming)) = tokio::time::timeout_at(until, endpoint.accept()).await {
+            println!("lan_host: packet from {}", incoming.remote_address());
+            match incoming.await {
+                Ok(connection) => {
+                    println!("lan_host: connected {}", connection.remote_address());
+                    let (mut send, _recv) = connection.open_bi().await.unwrap();
+                    send.write_all(b"hello").await.unwrap();
+                    send.finish().unwrap();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(err) => println!("lan_host: handshake failed ({err})"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn lan_watch() {
+        let expected = unhex(&std::env::var("LAN_CERT").unwrap()).unwrap();
+        // LAN_ADDRS: the sharer's card, dialed the way follow() dials it.
+        if let Ok(addrs) = std::env::var("LAN_ADDRS") {
+            let card = Card {
+                id: "pc".into(),
+                role: "host".into(),
+                addr: String::new(),
+                addrs: addrs.split(',').map(str::to_string).collect(),
+                cert: String::new(),
+                relay: false,
+            };
+            let targets = card.targets();
+            let (socket, _) = prepare().unwrap();
+            let started = std::time::Instant::now();
+            let (socket, reached) = punch_owned(socket, targets.clone()).await.unwrap();
+            println!("lan_watch: punch {:?} reached {:?}", started.elapsed(), reached);
+            let endpoint = client_endpoint(socket, expected).unwrap();
+            let order = dial_order(&reached, &targets);
+            println!("lan_watch: dial order {order:?}");
+            let (_connection, _send, mut recv) = open_any(&endpoint, order, None).await.unwrap();
+            println!("lan_watch: picture stream in {:?}", started.elapsed());
+            let got = recv.read_to_end(64).await.unwrap();
+            println!("lan_watch: got {:?}", String::from_utf8_lossy(&got));
+            return;
+        }
+        let peer: SocketAddr = std::env::var("LAN_PEER").unwrap().parse().unwrap();
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        if std::env::var("LAN_NARROW").is_err() {
+            widen_buffers(&socket);
+        }
+        let endpoint = client_endpoint(socket, expected).unwrap();
+        let started = std::time::Instant::now();
+        let connection = connect_with_retry(&endpoint, peer, Duration::from_secs(4)).await.unwrap();
+        println!("lan_watch: connected in {:?}", started.elapsed());
+        let (_send, mut recv) = connection.accept_bi().await.unwrap();
+        let got = recv.read_to_end(64).await.unwrap();
+        println!("lan_watch: got {:?}", String::from_utf8_lossy(&got));
     }
 
     // ---- Lossy-link comparison of the single stream and per-frame streams ----

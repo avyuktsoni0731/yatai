@@ -1995,7 +1995,7 @@ async fn connect(settings: &CallSettings, stage: Arc<Stage>) -> Result<(Joined, 
                 *guard = Some(tx);
             }
             if let Err(err) = direct::follow(participant.clone(), &identity, rx, playback).await {
-                eprintln!("picture direct: {err:#}");
+                crate::audio::session_log(&format!("picture direct: {err:#}"));
             }
             if let Ok(mut guard) = slot.lock() {
                 *guard = None;
@@ -2155,6 +2155,12 @@ async fn share_loop(
         "share started: {}x{} target {}fps cap {}kbps",
         config.width, config.height, config.target_fps, config.bitrate_kbps
     ));
+    // A fixed tick. The old per-iteration 200 ms sleep restarted on every
+    // audio packet (50 a second), so on a still screen it never fired and the
+    // once-a-second line went missing, which looked like a frozen loop.
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_tick = Instant::now();
     loop {
         if *stop.borrow() {
             break;
@@ -2191,6 +2197,7 @@ async fn share_loop(
             }
             unit = encoder.units.recv() => {
                 let Some(unit) = unit else { break };
+                let _slow = SlowStep::new("frame");
                 enter_room(
                     &room_media,
                     &mut room_ready,
@@ -2296,6 +2303,7 @@ async fn share_loop(
                 }
             }
             audio = encoder.audio.recv(), if audio_open => {
+                let _slow = SlowStep::new("audio");
                 enter_room(
                     &room_media,
                     &mut room_ready,
@@ -2321,7 +2329,15 @@ async fn share_loop(
                     note_log("desktop audio capture ended");
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+            _ = tick.tick() => {
+                // A tick far later than 200 ms means this task did not run:
+                // a step in it blocked, or the whole runtime or process stalled.
+                let since = last_tick.elapsed();
+                last_tick = Instant::now();
+                if since >= SHARE_STALL {
+                    note_log(&format!("share loop: {} ms since the last tick", since.as_millis()));
+                }
+                let _slow = SlowStep::new("tick");
                 enter_room(
                     &room_media,
                     &mut room_ready,
@@ -2359,6 +2375,32 @@ async fn share_loop(
     let _ = participant.unpublish_track(&publication.sid()).await;
     drop(picture);
     Ok(())
+}
+
+/// A share loop tick this late is logged.
+const SHARE_STALL: Duration = Duration::from_millis(1000);
+/// One step of the share loop taking this long is logged.
+const SLOW_STEP: Duration = Duration::from_millis(300);
+
+/// Logs, when dropped, a share loop step that held the loop too long.
+struct SlowStep {
+    name: &'static str,
+    began: Instant,
+}
+
+impl SlowStep {
+    fn new(name: &'static str) -> Self {
+        Self { name, began: Instant::now() }
+    }
+}
+
+impl Drop for SlowStep {
+    fn drop(&mut self) {
+        let took = self.began.elapsed();
+        if took >= SLOW_STEP {
+            note_log(&format!("share loop: the {} step took {} ms", self.name, took.as_millis()));
+        }
+    }
 }
 
 fn request_key(encoder: &ScreenEncoder, last_key: &mut Instant) {
