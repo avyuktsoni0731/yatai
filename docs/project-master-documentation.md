@@ -242,7 +242,15 @@ curl -sS http://127.0.0.1:8787/health
 curl -sS https://yatai-api.avyuktsoni.com/health
 ```
 
-Both curls should print `{"ok":true}`. With the relay on, `journalctl -u yatai -n 20` shows `relay: listening on udp 3479`. `npm test` in `workers/token` runs the relay tests.
+Both curls should print `{"ok":true}`.
+
+Back up the database before a change that rewrites stored data. `backup.js` saves every collection as Extended JSON and picks the same database the service uses, so a URI with no database name saves `mycord`, not the driver's default `test`:
+
+```bash
+cd /opt/yatai && set -a && . /etc/yatai.env && set +a
+node backup.js                                   # /root/yatai-backup-<date>/
+node backup.js --restore /root/yatai-backup-<date> users   # replaces that collection
+``` With the relay on, `journalctl -u yatai -n 20` shows `relay: listening on udp 3479`. `npm test` in `workers/token` runs the relay tests.
 
 ## 5. Build Yatai
 
@@ -268,7 +276,7 @@ The first launch asks for the microphone. The first share asks for screen record
 
 ### Windows
 
-Build on the Windows machine. The script the desktop uses sets `CARGO_TARGET_DIR=C:\t`, `RUSTFLAGS=-C target-feature=+crt-static`, runs `npm run tauri build -- --no-bundle`, and copies `C:\t\release\mycord-desktop.exe` to the Desktop as `Yatai.exe`. `--no-bundle` avoids an installer. The exe is unsigned.
+Build on the Windows machine, from the clone at `Desktop\afas_codebases\yatai` (`git pull` there first). The script the desktop uses (`Desktop\dcmax-shell-build.bat`) sets `CARGO_TARGET_DIR=C:\t`, `RUSTFLAGS=-C target-feature=+crt-static`, runs `npm run tauri build -- --no-bundle`, and copies `C:\t\release\mycord-desktop.exe` to the Desktop as `Yatai.exe`. `--no-bundle` avoids an installer. The exe is unsigned.
 
 ## 6. Limits, on purpose
 

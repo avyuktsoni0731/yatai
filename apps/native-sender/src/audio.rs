@@ -46,6 +46,10 @@ pub fn prime_capture_thread() {
 }
 
 pub fn session_log(line: &str) {
+    // Tests print their lines; only the app writes the user's session log.
+    if cfg!(test) {
+        return;
+    }
     let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else {
         return;
     };
