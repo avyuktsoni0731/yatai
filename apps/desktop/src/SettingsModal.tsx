@@ -1,12 +1,12 @@
 // The settings dialog: account details and the theme. It opens fresh each
 // time, filled from the current account.
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { accountError, fitPortrait } from "./format";
 import { CameraIcon, ContrastIcon, LogoutIcon, PersonIcon, SaveIcon } from "./icons";
 import type { Account } from "./model";
-import { Avatar, NameLine } from "./ui";
+import { Avatar, NameLine, useOutside, usePresence } from "./ui";
 
 type SettingsModalProps = {
   name: string;
@@ -18,6 +18,8 @@ type SettingsModalProps = {
   onLogOut: () => void;
   onSaved: (account: Account) => void;
   onClose: () => void;
+  /** "closing" while the dialog animates out. */
+  state: "open" | "closing";
 };
 
 /** `?preview=settings|appearance|photo` in development opens a filled-in dialog. */
@@ -27,7 +29,7 @@ function preview() {
   return value === "settings" || value === "appearance" || value === "photo" ? value : null;
 }
 
-export function SettingsModal({ name, displayName, portrait, setPortrait, theme, onTheme, onLogOut, onSaved, onClose }: SettingsModalProps) {
+export function SettingsModal({ name, displayName, portrait, setPortrait, theme, onTheme, onLogOut, onSaved, onClose, state }: SettingsModalProps) {
   const [settingsPane, setSettingsPane] = useState<"account" | "appearance">(() => (preview() === "appearance" ? "appearance" : "account"));
   const [pictureOpen, setPictureOpen] = useState(() => preview() === "photo");
   const [settingsBusy, setSettingsBusy] = useState(false);
@@ -36,9 +38,38 @@ export function SettingsModal({ name, displayName, portrait, setPortrait, theme,
     preview() ? { display: "Avyukt Soni", username: "Avyukt", password: "" } : { display: displayName, username: name, password: "" }
   ));
   const pictureInput = useRef<HTMLInputElement>(null);
+  const pictureRow = useRef<HTMLDivElement>(null);
+  const modal = useRef<HTMLDivElement>(null);
+  const pictureLayer = usePresence(pictureOpen);
+  useOutside(pictureOpen, [pictureRow], () => setPictureOpen(false));
+  // Focus moves into the dialog, so Tab and Escape start from here.
+  useEffect(() => {
+    modal.current?.focus();
+  }, []);
+  // "Saved." is a confirmation, not a state: it clears itself.
+  useEffect(() => {
+    if (settingsNote !== "Saved.") return;
+    const timer = window.setTimeout(() => setSettingsNote(""), 2400);
+    return () => window.clearTimeout(timer);
+  }, [settingsNote]);
   return (
-    <div className="settings-scrim" onMouseDown={onClose}>
-      <div className="settings-modal" role="dialog" aria-label="Settings" onMouseDown={(event) => event.stopPropagation()}>
+    <div className="settings-scrim" data-state={state} onMouseDown={onClose}>
+      <div
+        className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        tabIndex={-1}
+        ref={modal}
+        onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          // The photo menu closes first; the dialog closes on the next Escape.
+          if (event.key === "Escape" && pictureOpen) {
+            event.stopPropagation();
+            setPictureOpen(false);
+          }
+        }}
+      >
         <aside>
           <div className="settings-id">
             <Avatar name={displayName || name || "You"} image={portrait} />
@@ -56,16 +87,17 @@ export function SettingsModal({ name, displayName, portrait, setPortrait, theme,
           </button>
         </aside>
         <section>
+          <div className="settings-pane pane-in" key={settingsPane}>
           {settingsPane === "account" ? (
             <>
-              <div className="picture-row">
-                <button className="avatar-edit" type="button" aria-label="Profile picture options" onClick={() => setPictureOpen((open) => !open)}>
+              <div className="picture-row" ref={pictureRow}>
+                <button className="avatar-edit" type="button" aria-label="Profile picture options" aria-expanded={pictureOpen} onClick={() => setPictureOpen((open) => !open)}>
                   <Avatar name={displayName || name || "You"} image={portrait} />
                   <CameraIcon size={14} />
                 </button>
                 <strong>Change Profile Picture</strong>
-                {pictureOpen ? (
-                  <div className="picture-menu" role="menu">
+                {pictureLayer.mounted ? (
+                  <div className="picture-menu pop down" data-state={pictureLayer.state} role="menu">
                     <button type="button" onClick={() => pictureInput.current?.click()}>Change Profile Picture</button>
                     <button className="remove" type="button" onClick={() => { setPortrait(""); setPictureOpen(false); }}>Remove Profile Picture</button>
                   </div>
@@ -100,7 +132,8 @@ export function SettingsModal({ name, displayName, portrait, setPortrait, theme,
               </div>
             </>
           )}
-          {settingsNote ? <p className="settings-note">{settingsNote}</p> : null}
+          </div>
+          {settingsNote ? <p className={`settings-note${settingsNote === "Saved." ? " ok" : ""}`} key={settingsNote}>{settingsNote}</p> : null}
           <button className="settings-save" type="button" disabled={settingsBusy} onClick={() => {
             const saved = localStorage.getItem("mycord.session");
             if (!saved || saved === "1") return;

@@ -2,13 +2,13 @@
 // pending and add-friend cards. Its state belongs to the window; this is
 // only how it is drawn.
 
-import type { Dispatch, MutableRefObject, ReactNode, RefObject, SetStateAction } from "react";
+import { useRef, type Dispatch, type MutableRefObject, type ReactNode, type RefObject, type SetStateAction } from "react";
 import ramenUrl from "./ramen.svg";
 import type { Desk } from "./desk";
 import { clock, handleOf, noteDays, openEmojiPanel } from "./format";
 import { ChatBubbleIcon, CheckIcon, CloseIcon, PersonAddIcon, PersonSearchIcon, PhoneIcon, SendIcon, SmileIcon } from "./icons";
 import type { Ask, ChatRow, Line, PersonCard } from "./model";
-import { Avatar, NameLine } from "./ui";
+import { Avatar, NameLine, useOutside, usePresence } from "./ui";
 
 export type HomeViewProps = {
   name: string;
@@ -47,10 +47,20 @@ export type HomeViewProps = {
   dismissAsk: (askName: string, direction: Ask["direction"]) => void;
   rail: ReactNode;
   settingsLayer: ReactNode;
+  /** A call is going on behind this screen. */
+  inCall: boolean;
+  onReturnToCall: () => void;
 };
 
 export function HomeView(props: HomeViewProps) {
-  const { name, displayName, portrait, faces, desk, inbox, active, online, typing, lines, query, setQuery, draft, setDraft, chatNote, asks, foundPeople, looking, friendNote, friendOpen, setFriendOpen, pendingOpen, setPendingOpen, friendQuery, setFriendQuery, transcriptRef, stickTranscript, focusThread, openFriend, callFriend, sendNote, sendFriendRequest, acceptAsk, dismissAsk, rail, settingsLayer } = props;
+  const { name, displayName, portrait, faces, desk, inbox, active, online, typing, lines, query, setQuery, draft, setDraft, chatNote, asks, foundPeople, looking, friendNote, friendOpen, setFriendOpen, pendingOpen, setPendingOpen, friendQuery, setFriendQuery, transcriptRef, stickTranscript, focusThread, openFriend, callFriend, sendNote, sendFriendRequest, acceptAsk, dismissAsk, rail, settingsLayer, inCall, onReturnToCall } = props;
+const pendingRef = useRef<HTMLDivElement>(null);
+const friendRef = useRef<HTMLDivElement>(null);
+const addRef = useRef<HTMLButtonElement>(null);
+const pendingLayer = usePresence(pendingOpen);
+const friendLayer = usePresence(friendOpen);
+useOutside(pendingOpen, [pendingRef], () => setPendingOpen(false));
+useOutside(friendOpen, [friendRef, addRef], () => setFriendOpen(false));
 const needle = query.trim().toLowerCase().replace(/^@/, "");
 const added = desk.friends.filter((friend) => friend.added);
 const matchesPerson = (personName: string, shown?: string) => !needle || personName.toLowerCase().includes(needle) || (shown || "").toLowerCase().includes(needle) || handleOf(personName).includes(needle);
@@ -87,6 +97,11 @@ return (
     {settingsLayer}
         <header className="topbar" data-tauri-drag-region>
           <span className="topbar-title"><ChatBubbleIcon size={16} /> Chat</span>
+          {inCall ? (
+            <button className="return-call" type="button" onClick={onReturnToCall}>
+              <i className="live-dot" /> In a call · Return
+            </button>
+          ) : null}
         </header>
         <div className="shell">
           {rail}
@@ -140,7 +155,7 @@ return (
                   </section>
                   <section className="thread-pane">
                     {selected ? (
-                      <>
+                      <div className="thread-view pane-in" key={selected.name}>
                         <header className="thread-top">
                           <Avatar name={selected.display || selected.name} image={faces[selected.name.toLowerCase()] || ""} online={online.has(selected.name)} />
                           <span className="person-line">
@@ -187,25 +202,26 @@ return (
                         <div className="composer">
                           {chatNote ? <p className="hint">{chatNote}</p> : null}
                           <form onSubmit={(event) => { event.preventDefault(); sendNote(selected.name, selected.room); }}>
-                            <input id="composer-field" aria-label={`Message ${selected.display || selected.name}`} placeholder={`Message to ${selected.display || selected.name}`} value={draft} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setDraft(event.target.value)} />
+                            <input id="composer-field" autoFocus aria-label={`Message ${selected.display || selected.name}`} placeholder={`Message to ${selected.display || selected.name}`} value={draft} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setDraft(event.target.value)} />
                             <button className="emoji" type="button" aria-label="Add an emoji" onMouseDown={(event) => event.preventDefault()} onClick={openEmojiPanel}><SmileIcon size={18} /></button>
-                            <button className="send" type="submit" aria-label="Send message"><SendIcon size={18} /></button>
+                            <button className="send" type="submit" aria-label="Send message" title="Send" disabled={!draft.trim()}><SendIcon size={18} /></button>
                           </form>
                         </div>
-                      </>
+                      </div>
                     ) : (
-                      <div className="home-empty">
+                      <div className="home-empty pane-in">
                         <hr className="pane-rule" />
                         <div className="friend-tools">
-                          <div className="pending-slot">
-                            <button className="pending-open" type="button" onClick={() => { setFriendOpen(false); setPendingOpen((open) => !open); }}>
+                          <div className="pending-slot" ref={pendingRef}>
+                            <button className={`pending-open${pendingOpen ? " open" : ""}`} type="button" aria-expanded={pendingOpen} onClick={() => { setFriendOpen(false); setPendingOpen((open) => !open); }}>
                               Pending
                               {asks.length > 0 ? <span className="badge">{asks.length > 9 ? "9+" : asks.length}</span> : null}
                             </button>
-                            {pendingOpen ? (
-                              <div className="pending-card" role="dialog" aria-label="Pending requests">
+                            {pendingLayer.mounted ? (
+                              <div className="pending-card pop down" data-state={pendingLayer.state} role="dialog" aria-label="Pending requests">
                                 {friendNote ? <p className="pop-note">{friendNote}</p> : null}
                                 <p className="pending-label">Received</p>
+                                {received.length === 0 ? <p className="pending-none">No requests right now.</p> : null}
                                 {received.map((ask) => (
                                   <div className="pending-row" key={`in-${ask.name}`}>
                                     <Avatar name={ask.display || ask.name} image={faces[ask.name.toLowerCase()] || ""} />
@@ -218,6 +234,7 @@ return (
                                 ))}
                                 <hr />
                                 <p className="pending-label">Sent</p>
+                                {sent.length === 0 ? <p className="pending-none">You haven't sent any.</p> : null}
                                 {sent.map((ask) => (
                                   <div className="pending-row" key={`out-${ask.name}`}>
                                     <Avatar name={ask.display || ask.name} image={faces[ask.name.toLowerCase()] || ""} />
@@ -230,15 +247,15 @@ return (
                               </div>
                             ) : null}
                           </div>
-                          <button className="add-friend" type="button" onClick={() => { setPendingOpen(false); setFriendOpen((open) => !open); }}>
+                          <button className={`add-friend${friendOpen ? " open" : ""}`} ref={addRef} type="button" aria-expanded={friendOpen} onClick={() => { setPendingOpen(false); setFriendOpen((open) => !open); }}>
                             <PersonAddIcon size={18} /> Add Friend
                           </button>
                         </div>
-                        {friendOpen ? (
-                          <div className="friend-pop" role="dialog" aria-label="Search for a friend">
+                        {friendLayer.mounted ? (
+                          <div className="friend-pop pop down" data-state={friendLayer.state} ref={friendRef} role="dialog" aria-label="Search for a friend">
                             <label className="search">
                               <PersonSearchIcon size={20} />
-                              <input placeholder="Search for a friend" value={friendQuery} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setFriendQuery(event.target.value)} />
+                              <input autoFocus placeholder="Search for a friend" value={friendQuery} spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setFriendQuery(event.target.value)} />
                             </label>
                             {suggestions.map((hit) => (
                               <div className="friend-hit" key={hit.username}>
@@ -248,6 +265,8 @@ return (
                               </div>
                             ))}
                             {friendNote ? <p className="pop-note">{friendNote}</p> : null}
+                            {looking ? <p className="pop-note searching">Searching…</p> : null}
+                            {friendQuery.trim().replace(/^@/, "").length < 2 && !friendNote ? <p className="pop-note">Type at least two letters of a username.</p> : null}
                             {friendQuery.trim().replace(/^@/, "").length >= 2 && !looking && suggestions.length === 0 && !friendNote ? <p className="pop-note">No one matches that.</p> : null}
                           </div>
                         ) : null}

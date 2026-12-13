@@ -796,6 +796,7 @@ fn present_on_main(handle: &AppHandle) {
     // frame then discards it.
     thread_local! {
         static SHOWING: Cell<bool> = const { Cell::new(false) };
+        static REMOTE: Cell<bool> = const { Cell::new(false) };
         static ARMED: Cell<bool> = const { Cell::new(false) };
     }
     SURFACE.with(|slot| {
@@ -815,6 +816,7 @@ fn present_on_main(handle: &AppHandle) {
         if !rect.visible {
             surface.view = place(surface.view, false);
             SHOWING.with(|slot| slot.set(false));
+            REMOTE.with(|slot| slot.set(false));
             ARMED.with(|slot| slot.set(false));
             STAGE_LIVE.store(false, Ordering::Release);
             return;
@@ -829,6 +831,7 @@ fn present_on_main(handle: &AppHandle) {
         };
         if engine.picture_ended() {
             SHOWING.with(|slot| slot.set(false));
+            REMOTE.with(|slot| slot.set(false));
             ARMED.with(|slot| slot.set(false));
         }
         let showing = SHOWING.with(|slot| slot.get());
@@ -882,10 +885,12 @@ fn present_on_main(handle: &AppHandle) {
             .unwrap_or(false);
         if drew {
             SHOWING.with(|slot| slot.set(true));
+            REMOTE.with(|slot| slot.set(engine.drew_remote()));
         }
         punch(surface.view);
     });
-    emit_watching(handle, SHOWING.with(|slot| slot.get()));
+    // Our own share preview is not "watching" someone.
+    emit_watching(handle, SHOWING.with(|slot| slot.get()) && REMOTE.with(|slot| slot.get()));
 }
 
 #[cfg(target_os = "windows")]
@@ -900,6 +905,7 @@ fn present_on_main(handle: &AppHandle) {
     thread_local! {
         static SURFACE: RefCell<Surface> = RefCell::new(Surface { window: std::ptr::null_mut() });
         static SHOWING: Cell<bool> = const { Cell::new(false) };
+        static REMOTE: Cell<bool> = const { Cell::new(false) };
         static ARMED: Cell<bool> = const { Cell::new(false) };
     }
     extern "C" {
@@ -966,6 +972,7 @@ fn present_on_main(handle: &AppHandle) {
         if !rect.visible {
             surface.window = place(surface.window, false);
             SHOWING.with(|slot| slot.set(false));
+            REMOTE.with(|slot| slot.set(false));
             ARMED.with(|slot| slot.set(false));
             STAGE_LIVE.store(false, Ordering::Release);
             return;
@@ -980,6 +987,7 @@ fn present_on_main(handle: &AppHandle) {
         };
         if engine.picture_ended() {
             SHOWING.with(|slot| slot.set(false));
+            REMOTE.with(|slot| slot.set(false));
             ARMED.with(|slot| slot.set(false));
         }
         let showing = SHOWING.with(|slot| slot.get());
@@ -1019,10 +1027,12 @@ fn present_on_main(handle: &AppHandle) {
             .unwrap_or(false);
         if drew {
             SHOWING.with(|slot| slot.set(true));
+            REMOTE.with(|slot| slot.set(engine.drew_remote()));
         }
         punch(surface.window);
     });
-    emit_watching(handle, SHOWING.with(|slot| slot.get()));
+    // Our own share preview is not "watching" someone.
+    emit_watching(handle, SHOWING.with(|slot| slot.get()) && REMOTE.with(|slot| slot.get()));
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

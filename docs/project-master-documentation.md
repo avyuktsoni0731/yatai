@@ -73,11 +73,21 @@ The typing bubble is CSS. It shows only for the person whose thread is open.
 
 ### Call
 
-The phone beside a friend starts or joins the pair room. The room name is `yatai-` plus the two usernames, sorted and lowercased, cut to 64 characters. The sidebar Call button stays disabled.
+The phone beside a friend starts or joins the pair room. The room name is `yatai-` plus the two usernames, sorted and lowercased, cut to 64 characters. During a call the sidebar's Messages button brings the chats to the front without leaving the call; the phone button, which carries a green dot while a call is up, and a "Return" button in the chat title bar go back to it. With no call the phone button is disabled.
 
 Voice is the LiveKit microphone. Screen audio is a separate screenshare-audio track on the LiveKit path, and Opus packets beside the picture on the direct path. The watcher mixes the direct-path screen audio into WebRTC's own output through a render pre-processor in the patched `webrtc-sys` (`create_render_mix`), so the echo canceller hears it as far-end sound and keeps it out of the watcher's microphone. That only happens while WebRTC's output runs at 48 kHz. Otherwise, or with `YATAI_SCREEN_AUDIO=cpal`, the sound plays on its own output stream as before, outside the echo canceller. The log line `screen audio: call output runs at … Hz` shows which applies. While a call is up, the app tells the account service it is live, about every four seconds, so the friend’s phone can turn green. Ending the call tombstones that record so a late heartbeat cannot recreate the ring. A non-friend is rejected.
 
 Escape during a call does not hang up. Closing the chat underneath a call does not leave the room.
+
+Escape closes one layer at a time: the settings dialog (its photo menu first), then a menu or popover, then full screen, and only then the open chat. Every menu and popover also closes on a press outside it. Picking a resolution, frame rate or bitrate goes back to the stream options list; picking a device closes its list.
+
+The sharer sees their own share. While sharing, the engine decodes the stream it sends on a thread of its own (`SharePreview` in `app.rs`) and keeps the newest frame on the stage; the window draws it when no watched picture is waiting. It is the encoded picture, so it shows what the watcher gets. If that decoder falls behind, it skips to the next keyframe rather than show a broken frame. The window reports "watching" only for a watched picture, not for this preview.
+
+The window cuts holes in the native picture where its own controls sit (`stage_rect`). A control counts as hidden only by its effective opacity, the product of its own and its parents' up to the call panel. Before that, the cards inside the faded full-screen stack still reported full opacity, so their holes stayed open as two black boxes. While anything animates, the window re-sends the holes every frame for about half a second. In full screen, the controls stay up while a menu is open or the pointer is on them. The settings dialog has a hole of its own, so it is not drawn under the picture. On the Mac the holes are merged into one shape before they are cut (`stage_view.m`); cut with the even-odd rule, two overlapping holes cancelled and the picture showed where the cards overlapped the name pill. The name pill moves to the right when the cards sit in the bottom-left corner. A dropped card stack glides to the nearest corner, 12 px in from the edge, or 20 px in full screen.
+
+A Windows share draws the cursor into the picture, as the Mac capture does. Each frame still carries the pointer's position, meant for an overlay the watcher would draw, but no watcher draws it.
+
+Motion lives in `styles.css` under "Motion and feedback": one set of durations and easings, hover and pressed states for every control, enter and exit animations for menus, popovers, the settings dialog and the screens. `usePresence` in `ui.tsx` keeps a closing layer mounted while it animates out. Everything collapses to an instant change under the system's reduce-motion setting.
 
 ### Picture
 

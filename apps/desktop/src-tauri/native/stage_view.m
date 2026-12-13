@@ -78,13 +78,18 @@ void dcmax_stage_holes(void *ns_view, const double *xywh, int count, double radi
         if (width < 2.0 || height < 2.0) {
             return;
         }
-        CGMutablePathRef path = CGPathCreateMutable();
         CGRect bounds = CGRectMake(0.0, 0.0, width, height);
+        CGMutablePathRef outer = CGPathCreateMutable();
         if (radius > 0.5) {
-            CGPathAddRoundedRect(path, nil, bounds, radius, radius);
+            CGPathAddRoundedRect(outer, nil, bounds, radius, radius);
         } else {
-            CGPathAddRect(path, nil, bounds);
+            CGPathAddRect(outer, nil, bounds);
         }
+        // The holes are merged into one shape first, then cut out. Cutting
+        // them with the even-odd rule made two overlapping holes (cards
+        // dragged over the name pill) cancel, and the picture showed again
+        // where they overlapped.
+        CGPathRef holes = CGPathCreateMutable();
         for (int index = 0; index < count; index++) {
             double x = xywh[index * 4];
             double y = xywh[index * 4 + 1];
@@ -94,11 +99,23 @@ void dcmax_stage_holes(void *ns_view, const double *xywh, int count, double radi
                 continue;
             }
             CGRect hole = CGRectMake(x, height - y - holeHeight, holeWidth, holeHeight);
-            CGPathAddRoundedRect(path, nil, hole, 12.0, 12.0);
+            CGPathRef piece = CGPathCreateWithRoundedRect(hole, 12.0, 12.0, nil);
+            CGPathRef merged = CGPathCreateCopyByUnioningPath(holes, piece, false);
+            CGPathRelease(piece);
+            if (merged) {
+                CGPathRelease(holes);
+                holes = merged;
+            }
+        }
+        CGPathRef path = CGPathIsEmpty(holes) ? CGPathRetain(outer) : CGPathCreateCopyBySubtractingPath(outer, holes, false);
+        CGPathRelease(holes);
+        CGPathRelease(outer);
+        if (!path) {
+            return;
         }
         CAShapeLayer *mask = [CAShapeLayer layer];
         mask.frame = bounds;
-        mask.fillRule = kCAFillRuleEvenOdd;
+        mask.fillRule = kCAFillRuleNonZero;
         mask.path = path;
         layer.mask = mask;
         CGPathRelease(path);

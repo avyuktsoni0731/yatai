@@ -22,7 +22,7 @@ import {
 } from "./icons";
 import { BITRATES, RESOLUTIONS, type Gear, type Menu, type Person, type ScreenChoice, type StageView, type TileCorner } from "./model";
 import { playMute, playUnmute, primeAudio } from "./sounds";
-import { Avatar, VolumeRow } from "./ui";
+import { Avatar, usePresence, useSticky, VolumeRow } from "./ui";
 
 export type Slots = { main: StageView; a: StageView; b: StageView };
 
@@ -93,6 +93,18 @@ export function CallView(props: CallViewProps) {
   const size = RESOLUTIONS[resolution] ?? RESOLUTIONS[1];
   const volumeOpen = menu === "audio" || menu === "hear";
   const shareOpen = menu === "share" || menu === "screens" || menu === "stream" || menu === "resolution" || menu === "fps" || menu === "bitrate";
+  // Each menu stays mounted while it fades out, showing what it showed last.
+  const shown = useSticky(menu);
+  const shownPane = useSticky(devicePane);
+  const shareLayer = usePresence(shareOpen);
+  const deviceLayer = usePresence(menu === "devices");
+  const paneLayer = usePresence(menu === "devices" && devicePane !== null);
+  const volumeLayer = usePresence(volumeOpen && popAt !== null);
+  // Picking a value goes back to the list it came from, showing the new value.
+  const pick = (next: Partial<{ resolution: number; fps: number; bitrate: number }>) => {
+    tune(next);
+    setMenu("stream");
+  };
   const inputName = inputs.find((item) => item.id === inputId)?.name || "System default";
   const outputName = outputs.find((item) => item.id === outputId)?.name || "System default";
   const placePop = (clientX: number, clientY: number) => {
@@ -131,16 +143,17 @@ export function CallView(props: CallViewProps) {
     );
   };
   return (
-    <div className={`app mock${fullscreen ? " fullscreen" : ""}${fullscreen && chrome ? " chrome" : ""}`}>
+    <div className={`app mock call-app${fullscreen ? " fullscreen" : ""}${fullscreen && chrome ? " chrome" : ""}`}>
       {settingsLayer}
         <header className="topbar" data-tauri-drag-region>
           <span className="topbar-title"><PhoneInTalkIcon size={16} /> Call</span>
-          {notice || status ? <span className={`call-live${status && /microphone|could not|did not/i.test(status) ? " warn" : ""}`}>{notice ?? status}</span> : null}
+          {notice || status ? <span key={notice ?? status} className={`call-live${status && /microphone|could not|did not/i.test(status) ? " warn" : ""}`}>{notice ?? status}</span> : null}
           <button
             className="icon-quiet"
             type="button"
             aria-pressed={fullscreen}
             aria-label={fullscreen ? "Exit full screen" : "Full screen"}
+            title={fullscreen ? "Exit full screen (Esc)" : "Full screen"}
             onClick={() => {
               const on = !fullscreen;
               setFullscreen(on);
@@ -168,19 +181,19 @@ export function CallView(props: CallViewProps) {
                 <div className={`center-face${showCenter ? " shown" : ""}`}>
                   <Avatar name={presenting ? mainPerson : (featured?.name || you?.name || name || "You")} large />
                 </div>
-                {volumeOpen && popAt ? (
-                  <div className="voice-pop" role="dialog" aria-label={menu === "hear" ? "Screen audio" : "Voice"} style={{ left: popAt.x, top: popAt.y }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
-                    <VolumeRow label={menu === "hear" ? "Audio" : "Voice"} value={menu === "hear" ? screen : voice} onChange={menu === "hear" ? changeScreen : changeVoice} />
+                {volumeLayer.mounted && popAt ? (
+                  <div className="voice-pop pop" data-state={volumeLayer.state} role="dialog" aria-label={shown === "hear" ? "Screen audio" : "Voice"} style={{ left: popAt.x, top: popAt.y }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
+                    <VolumeRow label={shown === "hear" ? "Audio" : "Voice"} value={shown === "hear" ? screen : voice} onChange={shown === "hear" ? changeScreen : changeVoice} />
                   </div>
                 ) : null}
-                {shareOpen ? (
-                  <div className="menu-row" onContextMenu={(event) => event.stopPropagation()}>
-                    <div className="mock-menu" role="dialog" aria-label="Share">
-                      <button type="button" onClick={() => void showScreens()}>Select Screen <ChevronRightIcon size={18} /></button>
-                      <button type="button" onClick={() => setMenu("stream")}>Stream Options <ChevronRightIcon size={18} /></button>
+                {shareLayer.mounted ? (
+                  <div className="menu-row" data-state={shareLayer.state} onContextMenu={(event) => event.stopPropagation()}>
+                    <div className="mock-menu pop" role="dialog" aria-label="Share">
+                      <button type="button" className={shown === "screens" ? "current" : ""} onClick={() => void showScreens()}>Select Screen <ChevronRightIcon size={18} /></button>
+                      <button type="button" className={shown === "stream" || shown === "resolution" || shown === "fps" || shown === "bitrate" ? "current" : ""} onClick={() => setMenu(shown === "stream" ? "share" : "stream")}>Stream Options <ChevronRightIcon size={18} /></button>
                     </div>
-                    {menu === "screens" ? (
-                      <div className="mock-menu" role="dialog" aria-label="Select a screen">
+                    {shown === "screens" ? (
+                      <div className="mock-menu pop side" role="dialog" aria-label="Select a screen">
                         {picker && picker.length > 0 ? picker.map((choice) => (
                           <button key={choice.id} className="stack" type="button" onClick={() => void run(() => useScreen(choice.id))}>
                             <span>{choice.label}<small>{choice.width}x{choice.height}</small></span>
@@ -188,38 +201,38 @@ export function CallView(props: CallViewProps) {
                         )) : <p>No screens found.</p>}
                       </div>
                     ) : null}
-                    {menu === "stream" || menu === "resolution" || menu === "fps" || menu === "bitrate" ? (
-                      <div className="mock-menu" role="dialog" aria-label="Stream options">
-                        <button className="stack" type="button" onClick={() => setMenu("resolution")}><span>Resolution<small>{size.label.replace(" × ", "x")}</small></span><span className="chev"><ChevronRightIcon size={18} /></span></button>
-                        <button className="stack" type="button" onClick={() => setMenu("fps")}><span>Framerate<small>{fps} Hz</small></span><span className="chev"><ChevronRightIcon size={18} /></span></button>
-                        <button className="stack" type="button" onClick={() => setMenu("bitrate")}><span>Bitrate<small>{bitrate / 1000} Mbps</small></span><span className="chev"><ChevronRightIcon size={18} /></span></button>
+                    {shown === "stream" || shown === "resolution" || shown === "fps" || shown === "bitrate" ? (
+                      <div className="mock-menu pop side" role="dialog" aria-label="Stream options">
+                        <button className={`stack${shown === "resolution" ? " current" : ""}`} type="button" onClick={() => setMenu(shown === "resolution" ? "stream" : "resolution")}><span>Resolution<small>{size.label.replace(" × ", "x")}</small></span><span className="chev"><ChevronRightIcon size={18} /></span></button>
+                        <button className={`stack${shown === "fps" ? " current" : ""}`} type="button" onClick={() => setMenu(shown === "fps" ? "stream" : "fps")}><span>Framerate<small>{fps} Hz</small></span><span className="chev"><ChevronRightIcon size={18} /></span></button>
+                        <button className={`stack${shown === "bitrate" ? " current" : ""}`} type="button" onClick={() => setMenu(shown === "bitrate" ? "stream" : "bitrate")}><span>Bitrate<small>{bitrate / 1000} Mbps</small></span><span className="chev"><ChevronRightIcon size={18} /></span></button>
                       </div>
                     ) : null}
-                    {menu === "resolution" ? (
-                      <div className="mock-menu" role="dialog" aria-label="Resolution">
+                    {shown === "resolution" ? (
+                      <div className="mock-menu pop side" role="dialog" aria-label="Resolution">
                         {[...RESOLUTIONS].reverse().map((item) => {
                           const index = RESOLUTIONS.indexOf(item);
                           return (
-                            <button key={item.label} type="button" className={index === resolution ? "picked" : ""} onClick={() => tune({ resolution: index })}>
+                            <button key={item.label} type="button" className={index === resolution ? "picked" : ""} onClick={() => pick({ resolution: index })}>
                               <span>{item.label.replace(" × ", "x")}</span><i className="radio" />
                             </button>
                           );
                         })}
                       </div>
                     ) : null}
-                    {menu === "fps" ? (
-                      <div className="mock-menu" role="dialog" aria-label="Frame rate">
+                    {shown === "fps" ? (
+                      <div className="mock-menu pop side" role="dialog" aria-label="Frame rate">
                         {[30, 60].map((value) => (
-                          <button key={value} type="button" className={fps === value ? "picked" : ""} onClick={() => tune({ fps: value })}>
+                          <button key={value} type="button" className={fps === value ? "picked" : ""} onClick={() => pick({ fps: value })}>
                             <span>{value} Hz</span><i className="radio" />
                           </button>
                         ))}
                       </div>
                     ) : null}
-                    {menu === "bitrate" ? (
-                      <div className="mock-menu" role="dialog" aria-label="Bitrate">
+                    {shown === "bitrate" ? (
+                      <div className="mock-menu pop side" role="dialog" aria-label="Bitrate">
                         {BITRATES.map((value) => (
-                          <button key={value} type="button" className={bitrate === value ? "picked" : ""} onClick={() => tune({ bitrate: value })}>
+                          <button key={value} type="button" className={bitrate === value ? "picked" : ""} onClick={() => pick({ bitrate: value })}>
                             <span>{value / 1000} Mbps</span><i className="radio" />
                           </button>
                         ))}
@@ -238,6 +251,8 @@ export function CallView(props: CallViewProps) {
                   onContextMenu={(event) => event.stopPropagation()}
                   onPointerDown={(event) => {
                     if (event.button !== 0) return;
+                    // No text selection or native drag while moving the cards.
+                    event.preventDefault();
                     const origin = event.currentTarget.offsetParent;
                     if (!(origin instanceof HTMLElement)) return;
                     const originBox = origin.getBoundingClientRect();
@@ -277,9 +292,12 @@ export function CallView(props: CallViewProps) {
                     const x = event.clientX - originBox.left - drag.dx;
                     const y = event.clientY - originBox.top - drag.dy;
                     const corner: TileCorner = `${y + node.offsetHeight / 2 < originBox.height / 2 ? "t" : "b"}${x + node.offsetWidth / 2 < originBox.width / 2 ? "l" : "r"}`;
+                    // The same margin the corner classes use, or the cards
+                    // land and then jump when the class takes over.
+                    const edge = fullscreen ? 20 : 12;
                     const target = {
-                      x: corner.endsWith("l") ? 12 : originBox.width - node.offsetWidth - 12,
-                      y: corner.startsWith("t") ? 12 : originBox.height - node.offsetHeight - 12
+                      x: corner.endsWith("l") ? edge : originBox.width - node.offsetWidth - edge,
+                      y: corner.startsWith("t") ? edge : originBox.height - node.offsetHeight - edge
                     };
                     setTileCorner(corner);
                     setTileDragging(false);
@@ -296,6 +314,12 @@ export function CallView(props: CallViewProps) {
                       return;
                     }
                     requestAnimationFrame(() => setTileAt(target));
+                    // Hand over to the corner class once the glide is done,
+                    // even if no transitionend arrives (a hidden or
+                    // re-styled stack never sends one).
+                    window.setTimeout(() => {
+                      if (!tileDrag.current) setTileAt(null);
+                    }, 560);
                   }}
                 >
                   <div className={`tile-slot${presenting ? "" : " shut"}`}>
@@ -312,7 +336,7 @@ export function CallView(props: CallViewProps) {
                     </div>
                   </div>
                 </div>
-                <div className="name-pill">
+                <div className={`name-pill${tileCorner === "bl" ? " pill-right" : ""}`}>
                   {pillOnScreen ? <MonitorIcon size={16} /> : null}
                   {pillMuted ? <span className="muted-mic"><MicOffIcon size={16} /></span> : null}
                   <strong>{pillName}</strong>
@@ -324,6 +348,7 @@ export function CallView(props: CallViewProps) {
                         type="button"
                         aria-pressed={muted}
                         aria-label={muted ? "Unmute" : "Mute"}
+                        title={muted ? "Unmute" : "Mute"}
                         onClick={() => {
                           primeAudio();
                           const next = !muted;
@@ -337,17 +362,17 @@ export function CallView(props: CallViewProps) {
                       >
                         {muted ? <MicOffIcon size={18} /> : <MicIcon size={18} />}
                       </button>
-                      <button className={`caret${menu === "devices" ? " open" : ""}`} type="button" aria-label="Microphone settings" onClick={() => { setDevicePane(null); setMenu(menu === "devices" ? null : "devices"); }}>
+                      <button className={`caret${menu === "devices" ? " open" : ""}`} type="button" aria-label="Microphone settings" title="Microphone settings" aria-expanded={menu === "devices"} onClick={() => { setDevicePane(null); setMenu(menu === "devices" ? null : "devices"); }}>
                         <ChevronIcon size={16} />
                       </button>
-                      {menu === "devices" ? (
-                        <div className="pop-anchor" onContextMenu={(event) => event.stopPropagation()}>
-                          <div className="mock-menu" role="dialog" aria-label="Microphone settings" ref={micMenuRef}>
-                            <button className="stack" type="button" data-pane="input" onClick={() => setDevicePane(devicePane === "input" ? null : "input")}>
+                      {deviceLayer.mounted ? (
+                        <div className="pop-anchor" data-state={deviceLayer.state} onContextMenu={(event) => event.stopPropagation()}>
+                          <div className="mock-menu pop" role="dialog" aria-label="Microphone settings" ref={micMenuRef}>
+                            <button className={`stack${devicePane === "input" ? " current" : ""}`} type="button" data-pane="input" onClick={() => setDevicePane(devicePane === "input" ? null : "input")}>
                               <span>Input Device<small>{inputName}</small></span>
                               <span className="chev"><ChevronRightIcon size={18} /></span>
                             </button>
-                            <button className="stack" type="button" data-pane="output" onClick={() => setDevicePane(devicePane === "output" ? null : "output")}>
+                            <button className={`stack${devicePane === "output" ? " current" : ""}`} type="button" data-pane="output" onClick={() => setDevicePane(devicePane === "output" ? null : "output")}>
                               <span>Output Device<small>{outputName}</small></span>
                               <span className="chev"><ChevronRightIcon size={18} /></span>
                             </button>
@@ -356,13 +381,13 @@ export function CallView(props: CallViewProps) {
                               <i className={`check${noise ? " on" : ""}`}>{noise ? "✓" : ""}</i>
                             </button>
                           </div>
-                          {devicePane ? (
-                            <div className="mock-menu pane" role="dialog" aria-label={devicePane === "input" ? "Input Device" : "Output Device"} style={{ marginTop: paneShift }}>
-                              <button type="button" className={(devicePane === "input" ? inputId : outputId) === "" ? "picked" : ""} onClick={() => devicePane === "input" ? pickInput("") : pickOutput("")}>
+                          {paneLayer.mounted && shownPane ? (
+                            <div className="mock-menu pane pop side" data-state={paneLayer.state} role="dialog" aria-label={shownPane === "input" ? "Input Device" : "Output Device"} style={{ marginTop: paneShift }}>
+                              <button type="button" className={(shownPane === "input" ? inputId : outputId) === "" ? "picked" : ""} onClick={() => { if (shownPane === "input") pickInput(""); else pickOutput(""); setDevicePane(null); }}>
                                 <span>System default</span><i className="radio" />
                               </button>
-                              {(devicePane === "input" ? inputs : outputs).map((device) => (
-                                <button key={device.id} type="button" className={(devicePane === "input" ? inputId : outputId) === device.id ? "picked" : ""} onClick={() => devicePane === "input" ? pickInput(device.id) : pickOutput(device.id)}>
+                              {(shownPane === "input" ? inputs : outputs).map((device) => (
+                                <button key={device.id} type="button" className={(shownPane === "input" ? inputId : outputId) === device.id ? "picked" : ""} onClick={() => { if (shownPane === "input") pickInput(device.id); else pickOutput(device.id); setDevicePane(null); }}>
                                   <span>{device.name}</span><i className="radio" />
                                 </button>
                               ))}
@@ -371,15 +396,15 @@ export function CallView(props: CallViewProps) {
                         </div>
                       ) : null}
                     </div>
-                    <div className="tool">
-                      <button type="button" aria-label="Camera"><VideoIcon size={18} /></button>
-                      <button className="caret" type="button" aria-label="Camera" tabIndex={-1}><ChevronIcon size={16} /></button>
+                    <div className="tool unavailable" title="Camera isn't available yet">
+                      <button type="button" aria-label="Camera isn't available yet" disabled><VideoIcon size={18} /></button>
+                      <button className="caret" type="button" aria-hidden="true" tabIndex={-1} disabled><ChevronIcon size={16} /></button>
                     </div>
                     <div className={`tool${deaf ? " on" : ""}${volumeOpen ? " open" : ""}`}>
-                      <button type="button" aria-pressed={deaf} aria-label={deaf ? "Undeafen" : "Deafen"} onClick={toggleDeaf}>
+                      <button type="button" aria-pressed={deaf} aria-label={deaf ? "Undeafen" : "Deafen"} title={deaf ? "Undeafen" : "Deafen"} onClick={toggleDeaf}>
                         {deaf ? <HeadphonesOffIcon size={18} /> : <HeadphonesIcon size={18} />}
                       </button>
-                      <button className={`caret${volumeOpen ? " open" : ""}`} type="button" aria-label="Volume" onClick={(event) => {
+                      <button className={`caret${volumeOpen ? " open" : ""}`} type="button" aria-label="Volume" title="Volume" aria-expanded={volumeOpen} onClick={(event) => {
                         if (volumeOpen) { setMenu(null); return; }
                         const box = event.currentTarget.getBoundingClientRect();
                         placePop(box.left, box.top - 48);
@@ -390,15 +415,15 @@ export function CallView(props: CallViewProps) {
                     </div>
                     <span className="control-split" />
                     <div className={`tool${sharing ? " live" : ""}${shareOpen ? " open" : ""}`}>
-                      <button type="button" aria-pressed={sharing} aria-label={sharing ? "Stop sharing" : "Share screen"} onClick={() => void run(shareScreen)}>
+                      <button type="button" aria-pressed={sharing} aria-label={sharing ? "Stop sharing" : "Share screen"} title={sharing ? "Stop sharing" : "Share your screen"} onClick={() => void run(shareScreen)}>
                         {sharing ? <StopShareIcon size={18} /> : <ShareIcon size={18} />}
                       </button>
-                      <button className={`caret${shareOpen ? " open" : ""}`} type="button" aria-label="Share settings" onClick={() => setMenu(menu === "share" ? null : "share")}>
+                      <button className={`caret${shareOpen ? " open" : ""}`} type="button" aria-label="Share settings" title="Share settings" aria-expanded={shareOpen} onClick={() => setMenu(shareOpen ? null : "share")}>
                         <ChevronIcon size={16} />
                       </button>
                     </div>
                   </div>
-                  <button className="hangup" type="button" disabled={busy} aria-label="Leave" onClick={() => { primeAudio(); void run(() => invoke("leave")); }}>
+                  <button className="hangup" type="button" disabled={busy} aria-label="Leave the call" title="Leave the call" onClick={() => { primeAudio(); void run(() => invoke("leave")); }}>
                     <PhoneIcon size={18} />
                   </button>
                 </div>

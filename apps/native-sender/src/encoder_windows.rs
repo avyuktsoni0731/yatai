@@ -372,7 +372,10 @@ fn start_nvenc(config: &AppConfig) -> Result<ScreenEncoder> {
     });
     let settings = Settings::new(
         monitor,
-        CursorCaptureSettings::WithoutCursor,
+        // The cursor is drawn into the picture, as the Mac capture does. It
+        // was left out for an overlay the watcher draws itself, but no
+        // watcher drew it, so a Windows share had no cursor at all.
+        CursorCaptureSettings::WithCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,

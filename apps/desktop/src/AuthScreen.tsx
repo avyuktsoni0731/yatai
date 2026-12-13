@@ -37,7 +37,8 @@ export function AuthScreen({ authNote, setAuthNote, onSignedIn }: AuthScreenProp
     <div className="auth">
       <div className="auth-card">
         <form
-          className="auth-form"
+          key={authMode}
+          className="auth-form pane-in"
           onSubmit={(event) => {
             event.preventDefault();
             if (authBusy) return;
@@ -58,7 +59,7 @@ export function AuthScreen({ authNote, setAuthNote, onSignedIn }: AuthScreenProp
           <label>
             <span>{authMode === "login" ? "Email or Username" : "Email"} <i>*</i></span>
             <span className="auth-field">
-              <input value={authEmail} autoComplete="username" spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setAuthEmail(event.target.value)} />
+              <input value={authEmail} autoFocus autoComplete="username" spellCheck={false} autoCorrect="off" autoCapitalize="off" onChange={(event) => setAuthEmail(event.target.value)} />
             </span>
           </label>
           {authMode === "register" ? (
@@ -87,7 +88,7 @@ export function AuthScreen({ authNote, setAuthNote, onSignedIn }: AuthScreenProp
             </span>
           </label>
           {authMode === "login" ? (
-            <button className="auth-link" type="button" onClick={() => setAuthNote("Password reset isn't available yet.")}>Forget your password?</button>
+            <button className="auth-link" type="button" onClick={() => setAuthNote("Password reset isn't available yet.")}>Forgot your password?</button>
           ) : (
             <label>
               <span>Date of Birth <i>*</i></span>
@@ -116,8 +117,8 @@ export function AuthScreen({ authNote, setAuthNote, onSignedIn }: AuthScreenProp
               </span>
             </label>
           )}
-          <button className="auth-submit" type="submit" disabled={authBusy}>{authBusy ? "Please wait" : authMode === "login" ? "Log In" : "Create Account"}</button>
-          {authNote ? <p className="auth-note">{authNote}</p> : null}
+          <button className={`auth-submit${authBusy ? " busy" : ""}`} type="submit" disabled={authBusy || !(authMode === "login" ? loginReady : registerReady)}>{authBusy ? "Please wait" : authMode === "login" ? "Log In" : "Create Account"}</button>
+          {authNote ? <p className="auth-note" role="alert" key={authNote}>{authNote}</p> : null}
           {authMode === "login" ? (
             <p className="auth-switch">Need an account? <button type="button" onClick={() => { setAuthMode("register"); setAuthNote(""); }}>Register</button></p>
           ) : (

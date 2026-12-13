@@ -25,7 +25,7 @@ import {
   type TileCorner
 } from "./model";
 import { accountError, blendNotes, pairRoom, readCard } from "./format";
-import { Rail } from "./ui";
+import { Rail, usePresence } from "./ui";
 import { AuthScreen } from "./AuthScreen";
 import { SettingsModal } from "./SettingsModal";
 import { CallView } from "./CallView";
@@ -72,6 +72,8 @@ export function App() {
   const [active, setActive] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [prefsOpen, setPrefsOpen] = useState(false);
+  // During a call, the chats can be brought to the front without leaving it.
+  const [away, setAway] = useState(false);
   const [session, setSession] = useState(() => {
     const preview = import.meta.env.DEV ? new URLSearchParams(window.location.search).get("preview") : null;
     if (preview === "login" || preview === "register") return false;
@@ -114,8 +116,11 @@ export function App() {
   const onLiveRef = useRef<(frame: { type?: string; message?: ChatNote; username?: string; on?: boolean }) => void>(() => {});
   const phaseRef = useRef(phase);
   const closeChatRef = useRef<() => void>(() => {});
+  const escapeRef = useRef<() => void>(() => {});
+  const menuRef = useRef<Menu>(null);
   activeRef.current = active;
   phaseRef.current = phase;
+  menuRef.current = menu;
   const shareRef = useRef<() => Promise<void>>(async () => { });
   const panelRef = useRef<HTMLDivElement>(null);
   const micMenuRef = useRef<HTMLDivElement>(null);
@@ -352,6 +357,7 @@ export function App() {
         setFullscreen(false);
         setNotice(null);
         setMenu(null);
+        setAway(false);
         setStatus("");
         setBusy(false);
         playLeft();
@@ -408,15 +414,28 @@ export function App() {
       return;
     }
     let timer = 0;
-    const show = () => {
+    let overControls = false;
+    const hide = () => {
+      // A menu or the pointer on the controls keeps them up.
+      if (menuRef.current || overControls) {
+        timer = window.setTimeout(hide, 600);
+        return;
+      }
+      setChrome(false);
+    };
+    const show = (event?: MouseEvent) => {
+      const target = event?.target;
+      overControls = target instanceof Element && Boolean(target.closest(".call-dock, .tile-stack, .name-pill, .mock-menu, .voice-pop, .topbar"));
       setChrome(true);
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => setChrome(false), 1800);
+      timer = window.setTimeout(hide, 2200);
     };
     show();
     window.addEventListener("mousemove", show);
+    window.addEventListener("pointerdown", show);
     return () => {
       window.removeEventListener("mousemove", show);
+      window.removeEventListener("pointerdown", show);
       window.clearTimeout(timer);
     };
   }, [fullscreen]);
@@ -437,9 +456,10 @@ export function App() {
       /* Always clamp tile-stack inside the visible panel area */
       if (tileAtRef.current && !tileDrag.current) {
         const corner = tileCornerRef.current;
+        const edge = document.querySelector(".app.fullscreen") ? 20 : 12;
         setTileAt({
-          x: Math.min(box.width - stack.offsetWidth - 12, Math.max(12, corner.endsWith("l") ? 12 : box.width - stack.offsetWidth - 12)),
-          y: Math.min(box.height - stack.offsetHeight - 12, Math.max(12, corner.startsWith("t") ? 12 : box.height - stack.offsetHeight - 12))
+          x: Math.min(box.width - stack.offsetWidth - edge, Math.max(edge, corner.endsWith("l") ? edge : box.width - stack.offsetWidth - edge)),
+          y: Math.min(box.height - stack.offsetHeight - edge, Math.max(edge, corner.startsWith("t") ? edge : box.height - stack.offsetHeight - edge))
         });
       }
     };
@@ -459,7 +479,7 @@ export function App() {
   }, [menu, devicePane, inputs, outputs]);
 
   postStageRef.current = () => {
-    if (phase !== "call") return;
+    if (phase !== "call" || away) return;
     const stage = document.getElementById("stage");
     const panel = panelRef.current;
     if (!stage || !panel) return;
@@ -482,7 +502,14 @@ export function App() {
       radius = 12;
     } else {
       const cut = (node: Element) => {
-        if (fullscreen && Number(getComputedStyle(node).opacity) <= 0.02) return;
+        // Opacity is inherited visually but not in computed style: a card
+        // inside the faded-out stack still reports 1. Without walking up, its
+        // hole stayed open and showed as an empty black box over the picture.
+        let seen = 1;
+        for (let at: Element | null = node; at && at !== panel; at = at.parentElement) {
+          seen *= Number(getComputedStyle(at).opacity);
+        }
+        if (seen <= 0.02) return;
         const box = node.getBoundingClientRect();
         if (box.width < 2 || box.height < 2) return;
         const left = Math.round(box.x - x);
@@ -492,6 +519,9 @@ export function App() {
         holes.push({ x: left, y: top, width: Math.max(2, right - left), height: Math.max(2, bottom - top) });
       };
       panel.querySelectorAll(".face-tile, .name-pill, .controls, .hangup, .voice-pop, .mock-menu, .pop-anchor").forEach(cut);
+      // The settings dialog sits over the call too; without a hole the
+      // picture was drawn on top of it.
+      document.querySelectorAll(".settings-modal").forEach(cut);
     }
     void invoke("stage_rect", {
       body: { x, y, width: Math.max(2, width), height: Math.max(2, height), visible: true, radius, holes }
@@ -499,7 +529,7 @@ export function App() {
   };
 
   useEffect(() => {
-    if (phase !== "call") {
+    if (phase !== "call" || away) {
       void invoke("stage_rect", { body: { x: 0, y: 0, width: 0, height: 0, visible: false, radius: 0, holes: [] } }).catch(() => { });
       return;
     }
@@ -515,23 +545,25 @@ export function App() {
       window.removeEventListener("resize", post);
       void invoke("stage_rect", { body: { x: 0, y: 0, width: 0, height: 0, visible: false, radius: 0, holes: [] } }).catch(() => { });
     };
-  }, [phase]);
+  }, [phase, away]);
 
   useLayoutEffect(() => {
-    if (phase !== "call") return;
+    if (phase !== "call" || away) return;
     postStageRef.current();
-    if (!fullscreen) return;
+    // Menus, tiles and the full-screen controls animate in and out. Follow
+    // them for a little longer than the longest animation so the holes in
+    // the picture match where they end up, and close once they are gone.
     let frame = 0;
     const start = performance.now();
     const tick = (now: number) => {
       postStageRef.current();
-      if (now - start < 300) {
+      if (now - start < 560) {
         frame = requestAnimationFrame(tick);
       }
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [phase, fullscreen, chrome, sharing, watching, slots, tileCorner, tileAt, menu]);
+  }, [phase, away, fullscreen, chrome, sharing, watching, slots, tileCorner, tileAt, menu, devicePane, prefsOpen]);
 
   useEffect(() => {
     if (phase !== "call") return;
@@ -543,7 +575,7 @@ export function App() {
     if (!menu) return;
     const close = (event: PointerEvent) => {
       const target = event.target;
-      if (target instanceof Element && target.closest(".tool, .strip, .mock-menu, .slider-card, .voice-pop")) return;
+      if (target instanceof Element && target.closest(".caret, .mock-menu, .menu-row, .pop-anchor, .slider-card, .voice-pop")) return;
       setMenu(null);
       setDevicePane(null);
     };
@@ -570,17 +602,7 @@ export function App() {
         event.preventDefault();
         document.getElementById("thread-search")?.focus();
       }
-      if (event.key === "Escape") {
-        setMenu(null);
-        setDevicePane(null);
-        setFullscreen((current) => {
-          if (current) {
-            void invoke("set_fullscreen", { body: { on: false } }).catch(() => { });
-          }
-          return false;
-        });
-        if (phaseRef.current !== "call") closeChatRef.current();
-      }
+      if (event.key === "Escape") escapeRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -657,6 +679,7 @@ export function App() {
     setName(nextName);
     setRoom(target);
     setPrefsOpen(false);
+    setAway(false);
     setPhase("joining");
     setStatus("Joining the room.");
     persist({ name: nextName, room: target });
@@ -675,7 +698,10 @@ export function App() {
   }
 
   function callFriend(friendName: string, roomName?: string) {
-    if (phase === "call" || phase === "joining") return;
+    if (phase === "call" || phase === "joining") {
+      setAway(false);
+      return;
+    }
     const person = friendName.trim();
     const mine = (localStorage.getItem("mycord.user") || name).trim();
     const target = (roomName || pairRoom(mine, person)).trim();
@@ -939,11 +965,18 @@ export function App() {
     };
   }, []);
 
-  const transcriptMark = `${active ?? ""}:${phase}:${desk.threads.find((item) => item.name.toLowerCase() === (active ?? "").toLowerCase())?.notes.length ?? 0}:${typing.join(",")}`;
+  const transcriptMark = `${active ?? ""}:${phase}:${away}:${desk.threads.find((item) => item.name.toLowerCase() === (active ?? "").toLowerCase())?.notes.length ?? 0}:${typing.join(",")}`;
+  const scrolledThread = useRef<string | null>(null);
   useLayoutEffect(() => {
     const node = transcriptRef.current;
     if (!node || !stickTranscript.current) return;
-    node.scrollTop = node.scrollHeight;
+    // Opening a thread lands on its end; a new message in the open thread
+    // glides there.
+    const same = scrolledThread.current === active;
+    scrolledThread.current = active;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (same && !reduce) node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+    else node.scrollTop = node.scrollHeight;
   }, [transcriptMark]);
 
   useEffect(() => {
@@ -1092,6 +1125,31 @@ export function App() {
     }
     void postCircle(direction === "in" ? "reject" : "cancel", askName).catch((err: unknown) => setFriendNote(accountError(err)));
   }
+
+  // Escape closes the top layer only: the settings dialog, then a menu or
+  // popover, then full screen, and only then the open chat.
+  escapeRef.current = () => {
+    if (prefsOpen) {
+      setPrefsOpen(false);
+      return;
+    }
+    if (menu || devicePane) {
+      setMenu(null);
+      setDevicePane(null);
+      return;
+    }
+    if (friendOpen || pendingOpen) {
+      setFriendOpen(false);
+      setPendingOpen(false);
+      return;
+    }
+    if (fullscreen) {
+      setFullscreen(false);
+      void invoke("set_fullscreen", { body: { on: false } }).catch(() => { });
+      return;
+    }
+    if (phase !== "call" || away) closeChat();
+  };
 
   function closeChat() {
     setActive(null);
@@ -1287,19 +1345,35 @@ export function App() {
     setDeaf(true);
   }
 
+  const prefs = usePresence(prefsOpen, 180);
   const online = new Set(people.filter((person) => !person.local).map((person) => person.name));
+  const inCall = phase === "call";
+  const showCall = inCall && !away;
   const rail = (
     <Rail
       prefsOpen={prefsOpen}
-      onHome={closeChat}
+      place={showCall ? "call" : "chat"}
+      inCall={inCall}
+      onHome={() => {
+        if (inCall) setAway(true);
+        closeChat();
+      }}
+      onChat={() => {
+        if (inCall) setAway(true);
+      }}
+      onCall={() => {
+        setPrefsOpen(false);
+        setAway(false);
+      }}
       onPrefs={() => {
         setPrefsOpen((open) => !open);
       }}
     />
   );
 
-  const settingsLayer = prefsOpen ? (
+  const settingsLayer = prefs.mounted ? (
     <SettingsModal
+      state={prefs.state}
       name={name}
       displayName={displayName}
       portrait={portrait}
@@ -1312,7 +1386,7 @@ export function App() {
     />
   ) : null;
 
-  if (phase === "call") {
+  if (showCall) {
     return (
       <CallView
         people={people}
@@ -1416,6 +1490,8 @@ export function App() {
       dismissAsk={dismissAsk}
       rail={rail}
       settingsLayer={settingsLayer}
+      inCall={inCall}
+      onReturnToCall={() => setAway(false)}
     />
   );
 }

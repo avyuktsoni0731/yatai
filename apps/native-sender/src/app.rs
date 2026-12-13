@@ -47,6 +47,12 @@ struct Stage {
     clock: Arc<PlayClock>,
     stats: PictureStats,
     screen_gain: Arc<AtomicU32>,
+    /// The newest frame of this app's own share, decoded from the stream it
+    /// sends, so the sharer sees what the watcher gets. Drawn only when no
+    /// watched picture is waiting.
+    preview: Mutex<Option<Frame>>,
+    /// The last frame drawn was a watched one, not the preview.
+    drew_remote: AtomicBool,
 }
 
 /// Counters for one watched picture. The play thread and the window both
@@ -187,6 +193,8 @@ impl Engine {
             clock: PlayClock::new(),
             stats: PictureStats::new(),
             screen_gain: Arc::new(AtomicU32::new(100)),
+            preview: Mutex::new(None),
+            drew_remote: AtomicBool::new(false),
         });
         let stage_thread = Arc::clone(&stage);
         crate::noise::install();
@@ -307,9 +315,24 @@ impl Engine {
     /// One decoded picture, if the playback clock says it is time. The caller
     /// draws it on the native surface. The bytes are not sent anywhere else.
     pub fn with_picture<R>(&self, draw: impl FnOnce(&crate::present_gl::Picture) -> R) -> Option<R> {
-        let frame = take_frame(&self.stage)?;
-        self.stage.stats.shown.fetch_add(1, Ordering::Relaxed);
+        if let Some(frame) = take_frame(&self.stage) {
+            self.stage.stats.shown.fetch_add(1, Ordering::Relaxed);
+            self.stage.drew_remote.store(true, Ordering::Release);
+            return Some(draw(frame.pixels.as_ref()));
+        }
+        let frame = self.stage.preview.lock().ok()?.take()?;
+        self.stage.drew_remote.store(false, Ordering::Release);
         Some(draw(frame.pixels.as_ref()))
+    }
+
+    /// The last picture drawn came from the person being watched, not from
+    /// this app's own share preview.
+    pub fn drew_remote(&self) -> bool {
+        self.stage.drew_remote.load(Ordering::Acquire)
+    }
+
+    fn preview_waiting(&self) -> bool {
+        self.stage.preview.try_lock().map(|slot| slot.is_some()).unwrap_or(false)
     }
 
     /// The sharer closed the picture. The next call returns false until that
@@ -331,6 +354,9 @@ impl Engine {
     /// frame is drawn when it falls due, instead of on a fixed 16 ms sleep
     /// that drew about 52 of a 58 fps stream and kept the queue full.
     pub fn picture_due(&self) -> bool {
+        if self.preview_waiting() {
+            return true;
+        }
         let Some(now) = self.stage.clock.now_us() else {
             return false;
         };
@@ -344,11 +370,13 @@ impl Engine {
     /// A decoded frame is waiting. The window has to be on screen before it
     /// can be drawn, and taking the frame earlier throws it away.
     pub fn picture_ready(&self) -> bool {
-        self.stage
-            .frames
-            .lock()
-            .map(|frames| !frames.is_empty())
-            .unwrap_or(false)
+        self.preview_waiting()
+            || self
+                .stage
+                .frames
+                .lock()
+                .map(|frames| !frames.is_empty())
+                .unwrap_or(false)
     }
 }
 
@@ -1711,7 +1739,7 @@ async fn session(
                     }
                     Cmd::Share(picture) => {
                         if let Some(call) = call.as_mut() {
-                            start_share(call, picture, &notes).await;
+                            start_share(call, picture, &notes, &stage).await;
                         }
                     }
                     Cmd::StopShare => {
@@ -1726,7 +1754,7 @@ async fn session(
                                 && call.share_size.is_some_and(|size| size != (picture.width, picture.height));
                             if restart {
                                 stop_share(call).await;
-                                start_share(call, picture, &notes).await;
+                                start_share(call, picture, &notes, &stage).await;
                             } else if let Some(tune) = &call.tune {
                                 let _ = tune.send(picture);
                             }
@@ -2043,7 +2071,7 @@ async fn connect(settings: &CallSettings, stage: Arc<Stage>) -> Result<(Joined, 
     }, warning))
 }
 
-async fn start_share(call: &mut Joined, picture: PictureSettings, notes: &std::sync::mpsc::Sender<Note>) {
+async fn start_share(call: &mut Joined, picture: PictureSettings, notes: &std::sync::mpsc::Sender<Note>, stage: &Arc<Stage>) {
     if call.share.is_some() {
         return;
     }
@@ -2065,11 +2093,12 @@ async fn start_share(call: &mut Joined, picture: PictureSettings, notes: &std::s
     let participant = call.room.local_participant();
     let host = Arc::clone(&call.host);
     let notes_task = notes.clone();
+    let preview_stage = Arc::clone(stage);
     call.stop_share = Some(stop_tx);
     call.tune = Some(tune_tx);
     call.share_size = Some((picture.width, picture.height));
     call.share = Some(tokio::spawn(async move {
-        let result = share_loop(config, participant, host_rx, stop_rx, tune_rx).await;
+        let result = share_loop(config, participant, host_rx, stop_rx, tune_rx, preview_stage).await;
         if let Ok(mut guard) = host.lock() {
             *guard = None;
         }
@@ -2105,6 +2134,7 @@ async fn share_loop(
     incoming: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut tune: tokio::sync::watch::Receiver<PictureSettings>,
+    stage: Arc<Stage>,
 ) -> Result<()> {
     let room_media = Arc::new(AtomicBool::new(false));
     let pipe = direct::host(
@@ -2117,6 +2147,7 @@ async fn share_loop(
     .context("Could not open the direct picture")?;
     let picture = PictureSender::connect(pipe).context("Could not start the picture sender")?;
     let mut encoder = ScreenEncoder::start(&config).context("Could not capture the screen")?;
+    let mut preview = SharePreview::start(stage);
     let resolution = VideoResolution {
         width: encoder.width,
         height: encoder.height,
@@ -2244,6 +2275,7 @@ async fn share_loop(
                     fit_link(&encoder, &mut adapt, link_bps, room_ready);
                 }
                 picture.offer(&unit.payload, unit.keyframe, timestamp_us, unit.cursor);
+                preview.offer(&unit.payload, unit.keyframe);
                 if unit.captured_at.elapsed() > MAX_FRAME_AGE {
                     late += 1;
                     need_key = true;
@@ -2968,6 +3000,61 @@ impl PictureDecoder {
     }
 }
 
+/// Decodes this app's own outgoing stream on a thread of its own and keeps
+/// the newest frame on the stage, so the sharer sees what the watcher gets.
+/// The share loop never waits on it: when the decoder falls behind, frames
+/// are skipped up to the next keyframe, which keeps the preview from
+/// showing a picture built on missing frames.
+struct SharePreview {
+    feed: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    skipping: bool,
+}
+
+impl SharePreview {
+    fn start(stage: Arc<Stage>) -> Self {
+        let (feed, units) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+        let started = std::thread::Builder::new()
+            .name("mycord-preview".to_string())
+            .spawn(move || {
+                let mut decoder = PictureDecoder::new();
+                while let Ok(unit) = units.recv() {
+                    if let Some(frame) = decoder.decode(&unit) {
+                        if let Ok(mut slot) = stage.preview.lock() {
+                            *slot = Some(frame);
+                        }
+                    }
+                }
+                // The share stopped: take the last frame down.
+                if let Ok(mut slot) = stage.preview.lock() {
+                    *slot = None;
+                }
+                stage.ended.store(true, Ordering::Release);
+            })
+            .is_ok();
+        Self {
+            feed: started.then_some(feed),
+            skipping: true,
+        }
+    }
+
+    fn offer(&mut self, payload: &[u8], keyframe: bool) {
+        let Some(feed) = self.feed.as_ref() else {
+            return;
+        };
+        if self.skipping && !keyframe {
+            return;
+        }
+        self.skipping = match feed.try_send(payload.to_vec()) {
+            Ok(()) => false,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.feed = None;
+                true
+            }
+        };
+    }
+}
+
 struct Saved {
     name: String,
     room: String,
@@ -3190,6 +3277,8 @@ mod tests {
             clock: PlayClock::new(),
             stats: PictureStats::new(),
             screen_gain: Arc::new(AtomicU32::new(100)),
+            preview: Mutex::new(None),
+            drew_remote: AtomicBool::new(false),
         };
         store_frame(
             &stage,
