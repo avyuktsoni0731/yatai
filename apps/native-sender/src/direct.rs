@@ -84,6 +84,8 @@ pub async fn host(
     let keeper = relay
         .as_ref()
         .and_then(|pass| crate::relayed::keep(&socket, pass.clone(), crate::relayed::SHARER));
+    // A second handle on the QUIC socket, to punch toward the watcher.
+    let puncher = socket.try_clone().ok();
     let endpoint = server_endpoint(socket, &mine)?;
     log_line("picture direct: listening");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -100,9 +102,11 @@ pub async fn host(
     let (alive_tx, alive_rx) = tokio::sync::watch::channel(true);
     let (announce_tx, announce_rx) = tokio::sync::watch::channel(true);
     let announcer = participant.clone();
+    let me = identity.to_string();
     tokio::spawn(async move {
         let mut incoming = incoming;
         let announce_rx = announce_rx;
+        let mut punched: Option<(Vec<SocketAddr>, tokio::time::Instant)> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -120,9 +124,27 @@ pub async fn host(
                         .await;
                 }
                 message = incoming.recv() => {
-                    if message.is_none() {
+                    let Some(message) = message else {
                         let _ = alive_tx.send(false);
                         break;
+                    };
+                    // The watcher's card: send toward its addresses too, so
+                    // this side's NAT or IPv6 firewall lets its dial in.
+                    let Ok(card) = serde_json::from_slice::<Card>(&message) else { continue };
+                    if card.role != "watch" || card.id == me {
+                        continue;
+                    }
+                    let targets = card.targets();
+                    let fresh = match &punched {
+                        Some((last, at)) => *last != targets || at.elapsed() >= Duration::from_secs(5),
+                        None => true,
+                    };
+                    if fresh && !targets.is_empty() {
+                        if let Some(socket) = puncher.as_ref().and_then(|s| s.try_clone().ok()) {
+                            log_line(&format!("picture direct: punching toward {}", join_addrs(&targets)));
+                            tokio::spawn(punch_back(socket, targets.clone()));
+                        }
+                        punched = Some((targets, tokio::time::Instant::now()));
                     }
                 }
             }
@@ -205,6 +227,16 @@ pub async fn follow(
         relay: false,
     };
     let peer = exchange(&participant, &card, &mut incoming, true).await?;
+    // The sharer may have started after this card's last repeat. Send it once
+    // more so the sharer punches toward these addresses while this side dials.
+    let _ = participant
+        .publish_data(DataPacket {
+            payload: serde_json::to_vec(&card)?,
+            topic: Some(TOPIC.to_string()),
+            reliable: true,
+            destination_identities: Vec::new(),
+        })
+        .await;
     let targets = peer.targets();
     let expected = unhex(&peer.cert)?;
     log_line(&format!("picture direct: other app is at {}", join_addrs(&targets)));
@@ -368,6 +400,18 @@ async fn punch_owned(socket: UdpSocket, peers: Vec<SocketAddr>) -> Result<(UdpSo
     .context("punch task")?
 }
 
+/// The sharer's half of the punch: a short burst toward the watcher, from the
+/// QUIC socket. The socket is non-blocking once QUIC owns it; a full buffer
+/// just drops a packet.
+async fn punch_back(socket: UdpSocket, peers: Vec<SocketAddr>) {
+    for _ in 0..10 {
+        for peer in &peers {
+            crate::dual::send_to(&socket, PUNCH, *peer).ok();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn punch(socket: &UdpSocket, peers: &[SocketAddr]) -> Vec<SocketAddr> {
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -375,10 +419,11 @@ fn punch(socket: &UdpSocket, peers: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut reached = Vec::new();
     for _ in 0..8 {
         for peer in peers {
-            socket.send_to(PUNCH, peer).ok();
+            crate::dual::send_to(socket, PUNCH, *peer).ok();
         }
         let mut buf = [0u8; 64];
         if let Ok((size, from)) = socket.recv_from(&mut buf) {
+            let from = crate::dual::plain(from);
             if &buf[..size] == PUNCH && !reached.contains(&from) {
                 reached.push(from);
             }
@@ -386,7 +431,7 @@ fn punch(socket: &UdpSocket, peers: &[SocketAddr]) -> Vec<SocketAddr> {
     }
     for peer in &reached {
         for _ in 0..4 {
-            socket.send_to(PUNCH, peer).ok();
+            crate::dual::send_to(socket, PUNCH, *peer).ok();
         }
     }
     socket.set_nonblocking(true).ok();
@@ -670,7 +715,7 @@ async fn choose(
                     return Choice::Stop;
                 };
                 let tx = ready_tx.clone();
-                let from = incoming.remote_address();
+                let from = crate::dual::plain(incoming.remote_address());
                 log_line(&format!("picture direct: watcher knocked from {from}"));
                 tokio::spawn(async move {
                     match tokio::time::timeout(Duration::from_secs(3), incoming).await {
@@ -686,7 +731,7 @@ async fn choose(
                 let Some(connection) = ready else {
                     continue;
                 };
-                let from = connection.remote_address();
+                let from = crate::dual::plain(connection.remote_address());
                 match open_picture(connection).await {
                     Some(opened) => {
                         return Choice::Direct {
@@ -1062,13 +1107,16 @@ fn widen_buffers(socket: &UdpSocket) {
 }
 
 fn prepare() -> Result<(UdpSocket, Vec<SocketAddr>)> {
-    let socket = UdpSocket::bind("0.0.0.0:0").context("udp bind")?;
+    // One socket for both families: IPv6 has no NAT, so two machines with
+    // public IPv6 (most Indian mobile and fibre lines) can usually connect
+    // directly where IPv4 needs a relay.
+    let socket = crate::dual::bind().context("udp bind")?;
     widen_buffers(&socket);
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .ok();
     let port = socket.local_addr().context("local port")?.port();
-    let mut candidates = local_candidates(port);
+    let mut candidates = local_candidates(port, crate::dual::is_dual(&socket));
     match stun_mapped(&socket) {
         Ok(mapped) if mapped.is_ipv4() && !candidates.contains(&mapped) => candidates.push(mapped),
         Ok(_) => {}
@@ -1077,12 +1125,13 @@ fn prepare() -> Result<(UdpSocket, Vec<SocketAddr>)> {
     candidates.sort_by_key(rank);
     candidates.dedup();
     if candidates.is_empty() {
-        bail!("this app has no IPv4 address to share");
+        bail!("this app has no address to share");
     }
     Ok((socket, candidates))
 }
 
-fn local_candidates(port: u16) -> Vec<SocketAddr> {
+/// `v6`: the socket is dual-stack, so its public IPv6 addresses count too.
+fn local_candidates(port: u16, v6: bool) -> Vec<SocketAddr> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
@@ -1095,6 +1144,9 @@ fn local_candidates(port: u16) -> Vec<SocketAddr> {
                     if !addr.ip.is_loopback() && !addr.ip.is_link_local() =>
                 {
                     Some(SocketAddr::new(IpAddr::V4(addr.ip), port))
+                }
+                if_addrs::IfAddr::V6(addr) if v6 && crate::dual::is_global_v6(&addr.ip) => {
+                    Some(SocketAddr::new(IpAddr::V6(addr.ip), port))
                 }
                 _ => None,
             }
@@ -1127,8 +1179,11 @@ fn virtual_adapter(name: &str) -> bool {
 }
 
 fn rank(addr: &SocketAddr) -> u8 {
-    let IpAddr::V4(ip) = addr.ip() else {
-        return 3;
+    let ip = match addr.ip() {
+        IpAddr::V4(ip) => ip,
+        // A public IPv6 address is a direct path with no NAT in the way.
+        IpAddr::V6(ip) if crate::dual::is_global_v6(&ip) => return 1,
+        IpAddr::V6(_) => return 4,
     };
     let [first, second, third, _] = ip.octets();
     // VirtualBox's host-only network, and the iPhone USB/hotspot range. Both
@@ -1188,8 +1243,7 @@ fn stun_query(socket: &UdpSocket, server: &str) -> Result<SocketAddr> {
 
 fn stun_exchange(socket: &UdpSocket, server: SocketAddr) -> Result<SocketAddr> {
     let txid = transaction_id();
-    socket
-        .send_to(&binding_request(&txid), server)
+    crate::dual::send_to(socket, &binding_request(&txid), server)
         .with_context(|| format!("stun {server}"))?;
     let mut buf = [0u8; 1500];
     let (size, _) = socket
@@ -1593,7 +1647,7 @@ mod tests {
         use crate::relayed::{register, RelayPass, SHARER, WATCHER};
         let identity = make_cert().unwrap();
         let expected = identity.cert.clone();
-        let sharer_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sharer_socket = crate::dual::bind().unwrap();
         let sharer_pass = RelayPass { addr: relay, ticket: sharer_ticket.to_string() };
         assert!(register(&sharer_socket, &sharer_pass, SHARER), "the sharer registers");
         let host = tokio::spawn(async move {
@@ -1604,7 +1658,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
 
-        let watcher_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let watcher_socket = crate::dual::bind().unwrap();
         let watcher_pass = RelayPass { addr: relay, ticket: watcher_ticket.to_string() };
         assert!(register(&watcher_socket, &watcher_pass, WATCHER), "the watcher registers");
         let endpoint = client_endpoint(watcher_socket, expected).unwrap();
@@ -1612,7 +1666,7 @@ mod tests {
         let dead_end = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let started = std::time::Instant::now();
         let (connection, _send, mut recv) = open_any(&endpoint, vec![dead_end], Some(relay)).await.unwrap();
-        assert_eq!(connection.remote_address(), relay);
+        assert_eq!(crate::dual::plain(connection.remote_address()), relay);
         let mut buf = [0u8; 7];
         recv.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"picture");
@@ -1623,6 +1677,43 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_picture_goes_through_the_relay_when_the_sharer_cannot_be_reached() {
         share_through(stand_in_relay(), "sharer", "watcher").await;
+    }
+
+    /// The app's socket is dual-stack. QUIC on it must reach a sharer by its
+    /// IPv4 address and by its IPv6 address, the way cards list them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quic_on_the_dual_socket_reaches_ipv4_and_ipv6() {
+        let sharer_socket = crate::dual::bind().unwrap();
+        if !crate::dual::is_dual(&sharer_socket) {
+            return;
+        }
+        let port = sharer_socket.local_addr().unwrap().port();
+        let identity = make_cert().unwrap();
+        let expected = identity.cert.clone();
+        let sharer = tokio::spawn(async move {
+            let endpoint = server_endpoint(sharer_socket, &identity).unwrap();
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let connection = endpoint.accept().await.unwrap().await.unwrap();
+                seen.push(crate::dual::plain(connection.remote_address()));
+                let (mut send, _recv) = connection.open_bi().await.unwrap();
+                send.write_all(b"picture").await.unwrap();
+                send.finish().unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            seen
+        });
+        for target in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+            let socket = crate::dual::bind().unwrap();
+            let endpoint = client_endpoint(socket, expected.clone()).unwrap();
+            let peer: SocketAddr = target.parse().unwrap();
+            let (_connection, _send, mut recv) = open_any(&endpoint, vec![peer], None).await.unwrap();
+            let got = recv.read_to_end(16).await.unwrap();
+            assert_eq!(got, b"picture", "via {target}");
+        }
+        let seen = sharer.await.unwrap();
+        assert!(seen[0].is_ipv4(), "{seen:?}");
+        assert!(seen[1].is_ipv6(), "{seen:?}");
     }
 
     /// Dead addresses listed first (another network's LAN, ZeroTier) must not

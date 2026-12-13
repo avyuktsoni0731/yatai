@@ -231,11 +231,18 @@ impl AppConfig {
     }
 
     pub fn gop_frames(&self) -> u32 {
-        // One keyframe a second. A missed picture frame heals on the next one
-        // instead of smearing every later frame for two seconds.
-        self.target_fps.max(1)
+        // A keyframe every four seconds. A 1080p keyframe costs several times
+        // an ordinary frame, and one a second took a large share of the
+        // bitrate from fast video. Recovery does not wait for the next one:
+        // the watcher asks for a keyframe on any missing frame or failed
+        // decode, the sender asks after skipping frames, and LiveKit's
+        // receiver asks on its own path. This is the backstop behind those.
+        self.target_fps.max(1) * KEYFRAME_SECONDS
     }
 }
+
+/// Seconds between scheduled keyframes. See [`AppConfig::gop_frames`].
+const KEYFRAME_SECONDS: u32 = 4;
 
 fn parse_addr(raw: Option<&str>, flag: &str) -> Result<Option<SocketAddr>> {
     let Some(raw) = raw else {

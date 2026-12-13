@@ -77,11 +77,11 @@ pub fn register(socket: &UdpSocket, pass: &RelayPass, role: u8) -> bool {
     let mut buf = [0u8; 64];
     let mut bound = false;
     'attempts: while Instant::now() < deadline {
-        socket.send_to(&packet, pass.addr).ok();
+        crate::dual::send_to(socket, &packet, pass.addr).ok();
         let wait_until = Instant::now() + Duration::from_millis(150);
         while Instant::now() < wait_until {
             match socket.recv_from(&mut buf) {
-                Ok((size, from)) if from == pass.addr && is_bound(&buf[..size]) => {
+                Ok((size, from)) if crate::dual::plain(from) == pass.addr && is_bound(&buf[..size]) => {
                     bound = true;
                     break 'attempts;
                 }
@@ -114,7 +114,7 @@ pub fn keep(socket: &UdpSocket, pass: RelayPass, role: u8) -> Option<Keeper> {
             tokio::time::sleep(REFRESH).await;
             // The socket is non-blocking once QUIC has it; a full buffer just
             // skips this refresh.
-            let _ = clone.send_to(&packet, pass.addr);
+            let _ = crate::dual::send_to(&clone, &packet, pass.addr);
         }
     });
     Some(Keeper { task })

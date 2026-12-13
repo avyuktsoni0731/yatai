@@ -326,6 +326,21 @@ impl Engine {
         ended
     }
 
+    /// The next frame is due on screen now: the same test [`take_frame`] uses
+    /// to hand one out, without taking it. The draw loop polls this so a
+    /// frame is drawn when it falls due, instead of on a fixed 16 ms sleep
+    /// that drew about 52 of a 58 fps stream and kept the queue full.
+    pub fn picture_due(&self) -> bool {
+        let Some(now) = self.stage.clock.now_us() else {
+            return false;
+        };
+        self.stage
+            .frames
+            .try_lock()
+            .map(|frames| frames.front().is_some_and(|frame| frame.timestamp_us <= now || frames.len() >= 8))
+            .unwrap_or(false)
+    }
+
     /// A decoded frame is waiting. The window has to be on screen before it
     /// can be drawn, and taking the frame earlier throws it away.
     pub fn picture_ready(&self) -> bool {

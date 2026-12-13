@@ -684,6 +684,12 @@ fn watch_notes(handle: AppHandle) {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn watch_picture(handle: AppHandle) {
     static QUEUED: AtomicBool = AtomicBool::new(false);
+    // The window is redrawn at least every 16 ms for placement and the
+    // overlay holes, and sooner when the next picture falls due. Only the
+    // fixed 16 ms sleep plus the hop to the main thread came to ~19 ms a
+    // draw: about 52 of a 58 fps stream, with the queue full and the rest
+    // dropped.
+    let mut last_draw = std::time::Instant::now();
     std::thread::Builder::new()
         .name("mycord-present".to_string())
         .spawn(move || loop {
@@ -696,10 +702,26 @@ fn watch_picture(handle: AppHandle) {
                 std::thread::sleep(Duration::from_millis(40));
                 continue;
             }
+            // At most one draw per 4 ms, so a due frame the draw cannot take
+            // yet (the surface still arming) does not spin the main thread.
+            let since = last_draw.elapsed();
+            let due = since >= Duration::from_millis(16) || since >= Duration::from_millis(4) && {
+                let state = handle.state::<DesktopState>();
+                let engine = state.engine.try_lock();
+                engine
+                    .ok()
+                    .and_then(|engine| engine.as_ref().map(|engine| engine.picture_due()))
+                    .unwrap_or(false)
+            };
+            if !due {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             if QUEUED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
+                last_draw = std::time::Instant::now();
                 let draw = handle.clone();
                 let present = draw.clone();
                 if draw
@@ -712,7 +734,7 @@ fn watch_picture(handle: AppHandle) {
                     QUEUED.store(false, Ordering::Release);
                 }
             }
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(2));
         })
         .ok();
 }

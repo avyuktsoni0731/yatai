@@ -20,6 +20,7 @@ mod present_macos;
 mod publish;
 mod relay;
 mod relayed;
+mod dual;
 mod room_media;
 mod track_send;
 mod watch;
