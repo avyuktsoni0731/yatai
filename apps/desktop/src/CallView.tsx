@@ -29,6 +29,9 @@ export type Slots = { main: StageView; a: StageView; b: StageView };
 export type CallViewProps = {
   people: Person[];
   name: string;
+  /** This account's photo, and friends' photos by lowercase username. */
+  portrait: string;
+  faces: Record<string, string>;
   status: string;
   notice: string | null;
   sharing: boolean;
@@ -85,7 +88,7 @@ export type CallViewProps = {
 };
 
 export function CallView(props: CallViewProps) {
-  const { people, name, status, notice, sharing, watching, muted, setMuted, deaf, toggleDeaf, busy, fullscreen, setFullscreen, chrome, menu, setMenu, devicePane, setDevicePane, popAt, setPopAt, paneShift, slots, setSlots, tileAt, setTileAt, tileCorner, setTileCorner, tileDragging, setTileDragging, tileDrag, panelRef, micMenuRef, resolution, fps, bitrate, tune, voice, screen, changeVoice, changeScreen, inputs, outputs, inputId, outputId, pickInput, pickOutput, noise, pickNoise, picker, showScreens, useScreen, shareScreen, run, rail, settingsLayer } = props;
+  const { people, name, portrait, faces, status, notice, sharing, watching, muted, setMuted, deaf, toggleDeaf, busy, fullscreen, setFullscreen, chrome, menu, setMenu, devicePane, setDevicePane, popAt, setPopAt, paneShift, slots, setSlots, tileAt, setTileAt, tileCorner, setTileCorner, tileDragging, setTileDragging, tileDrag, panelRef, micMenuRef, resolution, fps, bitrate, tune, voice, screen, changeVoice, changeScreen, inputs, outputs, inputId, outputId, pickInput, pickOutput, noise, pickNoise, picker, showScreens, useScreen, shareScreen, run, rail, settingsLayer } = props;
   const others = people.filter((person) => !person.local);
   const featured = others.find((person) => person.speaking) ?? others[0];
   const you = people.find((person) => person.local);
@@ -126,6 +129,12 @@ export function CallView(props: CallViewProps) {
     : (slots.main === "self" || !featured ? you : featured);
   const pillName = pillPerson?.name || (presenting ? mainPerson : "Just you");
   const pillMuted = pillPerson ? (pillPerson.local ? muted : Boolean(pillPerson.muted)) : false;
+  // A participant's name in the call is their username: the call token sets
+  // no display name.
+  const photoFor = (who: string) => {
+    const mine = (you?.name || name).toLowerCase();
+    return who.toLowerCase() === mine ? portrait : faces[who.toLowerCase()] || "";
+  };
   const renderTile = (view: StageView, slot: "a" | "b") => {
     if (view === "remote" && !featured) return null;
     const person = view === "self" ? (you?.name || name || "You") : (featured?.name || "Guest");
@@ -137,7 +146,7 @@ export function CallView(props: CallViewProps) {
         data-tile={slot}
         id={view === "screen" ? "screen-tile" : undefined}
       >
-        {view === "screen" ? <MonitorIcon size={20} /> : <Avatar name={person} large />}
+        {view === "screen" ? <MonitorIcon size={20} /> : <Avatar name={person} image={photoFor(person)} large />}
         <span>{view === "screen" ? "Screen" : person}</span>
       </div>
     );
@@ -179,7 +188,7 @@ export function CallView(props: CallViewProps) {
               <div className="stage" id="stage" />
               <div className="call-chrome">
                 <div className={`center-face${showCenter ? " shown" : ""}`}>
-                  <Avatar name={presenting ? mainPerson : (featured?.name || you?.name || name || "You")} large />
+                  <Avatar name={presenting ? mainPerson : (featured?.name || you?.name || name || "You")} image={photoFor(presenting ? mainPerson : (featured?.name || you?.name || name || "You"))} large />
                 </div>
                 {volumeLayer.mounted && popAt ? (
                   <div className="voice-pop pop" data-state={volumeLayer.state} role="dialog" aria-label={shown === "hear" ? "Screen audio" : "Voice"} style={{ left: popAt.x, top: popAt.y }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
@@ -329,7 +338,7 @@ export function CallView(props: CallViewProps) {
                     <div className="tile-clip">
                       {presenting ? renderTile(slots.b, "b") : (
                         <div className={`face-tile you-tile${you?.speaking && !muted ? " speaking" : ""}`}>
-                          <Avatar name={you?.name || name || "You"} large />
+                          <Avatar name={you?.name || name || "You"} image={portrait} large />
                           <span>{you?.name || name || "You"}</span>
                         </div>
                       )}

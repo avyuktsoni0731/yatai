@@ -2207,6 +2207,8 @@ async fn share_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_tick = Instant::now();
+    let mut restarts: VecDeque<Instant> = VecDeque::new();
+    let mut failure: Option<anyhow::Error> = None;
     loop {
         if *stop.borrow() {
             break;
@@ -2242,7 +2244,49 @@ async fn share_loop(
                 }
             }
             unit = encoder.units.recv() => {
-                let Some(unit) = unit else { break };
+                let Some(unit) = unit else {
+                    // The capture or the hardware encoder gave up (a GPU wait
+                    // that timed out, a display change, a driver reset). This
+                    // used to end the share without a word: the window still
+                    // said "sharing" while the watcher saw black. Start a new
+                    // encoder on the same link instead; its first frame is a
+                    // keyframe, so the watcher picks up again by itself.
+                    let why = encoder
+                        .fatal_error()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "the capture ended".to_string());
+                    note_log(&format!("share: the screen encoder stopped ({why})"));
+                    restarts.retain(|at| at.elapsed() < ENCODER_RESTART_WINDOW);
+                    if restarts.len() >= ENCODER_RESTARTS {
+                        failure = Some(anyhow!("The screen capture keeps stopping ({why})"));
+                        break;
+                    }
+                    restarts.push_back(Instant::now());
+                    encoder.stop();
+                    match restart_encoder(&config, &resolution).await {
+                        Ok(next) => {
+                            encoder = next;
+                            audio_open = true;
+                            need_key = true;
+                            if room_ready {
+                                encoder.set_fps(aim.fps());
+                                encoder.set_bitrate_bps(aim.applied_bps());
+                            } else {
+                                let pace = adapt.pace();
+                                encoder.set_bitrate_bps(pace.bps);
+                                encoder.set_fps(pace.fps);
+                            }
+                            note_log("share: the screen encoder restarted");
+                            continue;
+                        }
+                        Err(err) => {
+                            note_log(&format!("share: the screen encoder did not restart ({err:#})"));
+                            failure = Some(anyhow!("The screen capture stopped ({why})"));
+                            break;
+                        }
+                    }
+                };
                 let _slow = SlowStep::new("frame");
                 enter_room(
                     &room_media,
@@ -2421,7 +2465,39 @@ async fn share_loop(
     encoder.stop();
     let _ = participant.unpublish_track(&publication.sid()).await;
     drop(picture);
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// At most this many encoder restarts in ENCODER_RESTART_WINDOW. Past that,
+/// the share ends and says why, rather than flickering forever.
+const ENCODER_RESTARTS: usize = 4;
+const ENCODER_RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+/// A new encoder for a share whose encoder stopped. It must be the size the
+/// LiveKit track was published at; a display that changed size ends the
+/// share instead. A failed start is tried twice more, a moment apart.
+async fn restart_encoder(config: &AppConfig, resolution: &VideoResolution) -> Result<ScreenEncoder> {
+    let mut last = anyhow!("the encoder did not start");
+    for attempt in 0..3u64 {
+        tokio::time::sleep(Duration::from_millis(200 + attempt * 400)).await;
+        match ScreenEncoder::start(config) {
+            Ok(next) if next.width == resolution.width && next.height == resolution.height => return Ok(next),
+            Ok(next) => {
+                anyhow::bail!(
+                    "the screen is now {}x{}, the share was {}x{}",
+                    next.width,
+                    next.height,
+                    resolution.width,
+                    resolution.height
+                );
+            }
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
 }
 
 /// A share loop tick this late is logged.

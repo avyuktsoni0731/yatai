@@ -477,7 +477,7 @@ fn spawn_encode_thread(shared: Arc<Shared>, tx: mpsc::Sender<AccessUnit>) -> Joi
                 if requested != applied_bitrate {
                     let status = unsafe { nvenc_set_bitrate(session, requested as i32) };
                     if status != 0 {
-                        eprintln!("nvenc bitrate change failed: {}", last_error(session));
+                        crate::audio::session_log(&format!("nvenc bitrate change failed: {}", last_error(session)));
                     }
                     applied_bitrate = requested;
                 }
@@ -672,7 +672,9 @@ fn mark_failed(shared: &Shared, message: String) {
 }
 
 fn remember_fatal(shared: &Shared, message: &str) {
-    eprintln!("screen encoder stopped: {message}");
+    // Into the session log: on stderr alone, nobody ever saw why a share
+    // went black.
+    crate::audio::session_log(&format!("screen encoder stopped: {message}"));
     if let Ok(mut fatal) = shared.fatal.lock() {
         if fatal.is_none() {
             *fatal = Some(message.to_string());

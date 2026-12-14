@@ -633,10 +633,14 @@ async fn serve(
                 prelude,
             } => {
                 let per_frame = crate::frames::negotiated(&connection);
-                log_line(if per_frame {
-                    "picture direct: carrying the picture, one stream per frame"
+                // Which of the knocking addresses won says what carried the
+                // picture: IPv6, a home network, a VPN such as ZeroTier, or
+                // the relay.
+                let over = crate::dual::plain(connection.remote_address());
+                log_line(&if per_frame {
+                    format!("picture direct: carrying the picture over {over}, one stream per frame")
                 } else {
-                    "picture direct: carrying the picture"
+                    format!("picture direct: carrying the picture over {over}")
                 });
                 // The first write makes the stream visible to the watcher. The
                 // per-frame path sends one hello byte; the older path, the

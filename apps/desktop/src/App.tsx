@@ -1391,6 +1391,8 @@ export function App() {
       <CallView
         people={people}
         name={name}
+        portrait={portrait}
+        faces={faces}
         status={status}
         notice={notice}
         sharing={sharing}
